@@ -32,6 +32,8 @@ const shutdown = createAppShutdownRuntime({
   settingsFlush,
   confirm: win => confirmSettingsFlush(win),
   cleanup: async () => {
+    try { playbackEngine.stopAll(); } catch {}
+    try { audioEngine.stop(); } catch {}
     discoverCacheLifecycle?.close();
     await remoteArtworkCache?.close();
     thumbnailRuntime.stop();
@@ -45,6 +47,9 @@ const shutdown = createAppShutdownRuntime({
   }
 });
 const { createMediaServerRuntime } = require("./runtime/media-server.cjs");
+const { createAudioDecodeEngine } = require("./runtime/audio-engine.cjs");
+const { createPlaybackEngine } = require("./runtime/playback-engine.cjs");
+const { AUDIO_PICKER_EXTENSIONS } = require("./audio-formats.cjs");
 const { createThumbnailRuntime } = require("./runtime/thumbnail-runtime.cjs");
 const { createGenreMetadataBackfill } = require("./runtime/genre-backfill.cjs");
 const { createSpotifyClient, SPOTIFY_BROWSER_UA } = require("./runtime/spotify-client.cjs");
@@ -142,7 +147,7 @@ const {
 });
 
 const PIXEL_ART_CACHE_TTL_MS = 30_000;
-const FILE_INFO_CACHE_TTL_MS = 4_000;
+const FILE_INFO_CACHE_TTL_MS = 30_000;
 const MAIN_TASK_YIELD_MS = 0;
 
 let pixelArtDirectoryCache = { value: "", expiresAt: 0 };
@@ -196,16 +201,31 @@ function getFileInfoCached(filePath) {
   return info;
 }
 
+const audioEngine = createAudioDecodeEngine({
+  getFfmpegPath,
+  cacheDir: path.join(app.getPath("userData"), "playback-cache-v1"),
+  fileExists,
+  getFileInfoCached
+});
+const playbackEngine = createPlaybackEngine({
+  getFfmpegPath,
+  fileExists,
+  getFileInfoCached,
+  isAudioFile: filePath => isAudioFile(filePath)
+});
 const mediaServerRuntime = createMediaServerRuntime({
   protocol,
   net,
   getFileInfoCached,
-  fileExists
+  fileExists,
+  audioEngine,
+  playbackEngine
 });
 const startLocaltifyMediaServer = mediaServerRuntime.start;
 const stopLocaltifyMediaServer = mediaServerRuntime.stop;
 const registerLocaltifyMediaProtocol = mediaServerRuntime.registerProtocol;
 const safeMediaUrl = mediaServerRuntime.safeMediaUrl;
+const safePcmUrl = mediaServerRuntime.safePcmUrl;
 const getMediaFileVersion = mediaServerRuntime.getMediaFileVersion;
 const MEDIA_TOKEN_TTL_MS = mediaServerRuntime.tokenTtlMs;
 
@@ -379,6 +399,8 @@ const {confirmSettingsFlush, attachCloseToTray} = createWindowCloseRuntime({
 });
 
 function updateNativeMediaState(payload = {}) {
+  const previous = nativeMediaState;
+  const previousMinimizeToTray = minimizeToTray;
   const volume = Number(payload.volume);
   nativeMediaState = {
     ...nativeMediaState,
@@ -392,8 +414,20 @@ function updateNativeMediaState(payload = {}) {
     hasSong: Boolean(payload.hasSong)
   };
   if (Object.prototype.hasOwnProperty.call(payload, "minimizeToTray")) minimizeToTray = Boolean(payload.minimizeToTray);
-  updateTrayMenu();
-  updateTaskbarButtons();
+  const trayChanged =
+    previous.isPlaying !== nativeMediaState.isPlaying ||
+    previous.muted !== nativeMediaState.muted ||
+    previous.title !== nativeMediaState.title ||
+    previous.artist !== nativeMediaState.artist ||
+    previous.hasSong !== nativeMediaState.hasSong ||
+    previousMinimizeToTray !== minimizeToTray;
+  const taskbarChanged =
+    previous.isPlaying !== nativeMediaState.isPlaying ||
+    previous.title !== nativeMediaState.title ||
+    previous.artist !== nativeMediaState.artist ||
+    previous.hasSong !== nativeMediaState.hasSong;
+  if (trayChanged) updateTrayMenu();
+  if (taskbarChanged) updateTaskbarButtons();
   appMenu.update(nativeMediaState);
   return { ok: true, state: nativeMediaState, minimizeToTray };
 }
@@ -578,7 +612,7 @@ async function cacheSpotifyCoverImage(coverUrl, stableKey = "") {
 }
 
 function isAudioFile(filePath) {
-  return /\.(mp3|wav|ogg|flac|m4a|aac|opus|aiff|aif)$/i.test(filePath || "");
+  return /\.(mp3|mp2|mp1|mpa|wav|w64|rf64|bwf|ogg|oga|opus|spx|flac|fla|m4a|m4b|m4r|aac|alac|webm|mka|aiff|aif|aifc|ape|wv|mpc|mp\+|mpp|tta|tak|wma|asf|dsf|dff|ac3|eac3|dts|caf|au|snd|amr|3ga|shn)$/i.test(filePath || "");
 }
 
 function isImageFile(filePath) {
@@ -936,7 +970,7 @@ function analyzeVolumeGain(filePath) {
     if (!fileExists(filePath) || !isAudioFile(filePath)) { resolve({ ok: false, volumeGain: 1, error: "file missing or unsupported" }); return; }
     const ffmpegPath = getFfmpegPath();
     if (!ffmpegPath || !fileExists(ffmpegPath)) { resolve({ ok: false, volumeGain: 1, error: "ffmpeg missing" }); return; }
-    execFile(ffmpegPath, ["-hide_banner", "-nostats", "-i", filePath, "-af", "volumedetect", "-f", "null", "-"], { windowsHide: true, timeout: 45000, maxBuffer: 1024 * 1024 * 6 }, (error, stdout, stderr) => {
+    execFile(ffmpegPath, ["-hide_banner", "-nostats", "-threads", "1", "-t", "90", "-i", filePath, "-af", "volumedetect", "-f", "null", "-"], { windowsHide: true, timeout: 45000, maxBuffer: 1024 * 1024 * 6 }, (error, stdout, stderr) => {
       const text = `${stdout || ""}\n${stderr || ""}`;
       const mean = Number((text.match(/mean_volume:\s*(-?[0-9.]+) dB/i) || [])[1]);
       const max = Number((text.match(/max_volume:\s*(-?[0-9.]+) dB/i) || [])[1]);
@@ -951,7 +985,7 @@ function analyzeVolumeGain(filePath) {
 }
 
 function openImportDialog(senderWindow) {
-  const dialogOptions = { title: "Import local music files to localtify library", buttonLabel: "Add to Library", properties: ["openFile", "multiSelections"], filters: [{ name: "Audio Files", extensions: ["mp3", "wav", "ogg", "flac", "m4a", "aac", "opus", "aiff", "aif"] }] };
+  const dialogOptions = { title: "Import local music files to localtify library", buttonLabel: "Add to Library", properties: ["openFile", "multiSelections"], filters: [{ name: "Audio Files", extensions: AUDIO_PICKER_EXTENSIONS }] };
   return senderWindow && !senderWindow.isDestroyed() ? dialog.showOpenDialog(senderWindow, dialogOptions) : dialog.showOpenDialog(dialogOptions);
 }
 
@@ -1306,11 +1340,52 @@ app.whenReady().then(async () => {
       const serverReady = await startLocaltifyMediaServer();
       if (!serverReady || !mediaServerRuntime.getPort()) return { ok: false, filePath, fileExists: true, error: "local media server unavailable" };
       const versionInfo = getMediaFileVersion(filePath);
-      return { ok: true, filePath, url: safeMediaUrl(filePath), fileExists: true, sizeBytes: versionInfo.sizeBytes, mtimeMs: versionInfo.mtimeMs, cacheTtlMs: MEDIA_TOKEN_TTL_MS };
+      const probe = await audioEngine.inspectTrack(filePath, { forceTranscode: payload?.transcode === true });
+      const transcoded = Boolean(probe?.ok && probe.needsTranscode);
+      return {
+        ok: true,
+        filePath,
+        url: safeMediaUrl(filePath, { transcode: transcoded }),
+        fileExists: true,
+        sizeBytes: versionInfo.sizeBytes,
+        mtimeMs: versionInfo.mtimeMs,
+        cacheTtlMs: MEDIA_TOKEN_TTL_MS,
+        transcoded,
+        ...(probe?.codec ? { codec: probe.codec } : {})
+      };
     } catch (error) {
       console.log("[localtify playback resolve error]", error?.message || error);
       return { ok: false, fileExists: undefined, error: error?.message || "could not resolve playback url" };
     }
+  });
+
+  ipcRouter.handle("playback:engine-status", async () => {
+    return playbackEngine.getStatus();
+  });
+
+  ipcRouter.handle("playback:engine-open", async (_event, payload = {}) => {
+    try {
+      const filePath = String(payload?.filePath || "").trim();
+      const opened = await playbackEngine.openTrack(filePath);
+      if (!opened.ok) return opened;
+      const serverReady = await startLocaltifyMediaServer();
+      if (!serverReady || !mediaServerRuntime.getPort()) {
+        return { ok: false, engine: "localtify-pcm", filePath, fileExists: true, error: "local media server unavailable" };
+      }
+      const startSeconds = Math.max(0, Number(payload?.startSeconds) || 0);
+      const pcmUrl = safePcmUrl(filePath, startSeconds);
+      if (!pcmUrl) {
+        return { ok: false, engine: "localtify-pcm", filePath, fileExists: true, error: "could not mint pcm stream url" };
+      }
+      return { ...opened, pcmUrl, cacheTtlMs: MEDIA_TOKEN_TTL_MS };
+    } catch (error) {
+      return { ok: false, engine: "localtify-pcm", error: error?.message || "could not open track in pcm engine" };
+    }
+  });
+
+  ipcRouter.handle("playback:engine-stop", async () => {
+    playbackEngine.stopAll();
+    return { ok: true };
   });
 
   registerCoverIpc(ipcRouter, {
@@ -1413,14 +1488,22 @@ app.whenReady().then(async () => {
   ipcRouter.handle("settings:save", async (_event, settings) => {
     try {
       if (!settings || typeof settings !== "object") return getSettings();
-      if (Array.isArray(settings.watchedFolders)) libraryWatcher?.setFolders(settings.watchedFolders);
-      if (Object.prototype.hasOwnProperty.call(settings, "startWithWindows")) setStartWithWindows(Boolean(settings.startWithWindows));
-      if (Object.prototype.hasOwnProperty.call(settings, "minimizeToTray")) {
+      const previous = getSettings();
+      if (Array.isArray(settings.watchedFolders) &&
+          JSON.stringify(previous.watchedFolders || []) !== JSON.stringify(settings.watchedFolders)) {
+        libraryWatcher?.setFolders(settings.watchedFolders);
+      }
+      if (Object.prototype.hasOwnProperty.call(settings, "startWithWindows") &&
+          Boolean(previous.startWithWindows) !== Boolean(settings.startWithWindows)) {
+        setStartWithWindows(Boolean(settings.startWithWindows));
+      }
+      if (Object.prototype.hasOwnProperty.call(settings, "minimizeToTray") &&
+          Boolean(previous.minimizeToTray) !== Boolean(settings.minimizeToTray)) {
         minimizeToTray = Boolean(settings.minimizeToTray);
         if (minimizeToTray) ensureTray();
         updateTrayMenu();
       }
-      return saveSettings(preserveExperimentalSettings(settings, getSettings()));
+      return saveSettings(preserveExperimentalSettings(settings, previous));
     } catch (error) { console.log("[localitfy settings save error]", error?.message); throw error; }
   });
 

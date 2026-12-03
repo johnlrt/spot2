@@ -4,7 +4,7 @@ import { makeLocalId } from "../../shared/storage/localStorage";
 import { collapseSpaces, lower, normalizeUiText, safeNumber } from "../../shared/utils/format";
 
 export function removeUrlNoise(text: string) { return collapseSpaces(String(text||"").replace(/https?:\/\/\S+/gi," ").replace(/www\.\S+/gi," ").replace(/(?:youtube|youtu\.be|soundcloud|spotify|bandcamp|tiktok|instagram|discord)\S*/gi," ")); }
-export function stripAudioExtension(fileName = "") { return normalizeUiText(fileName).replace(/\.(mp3|flac|wav|m4a|aac|ogg|opus|webm|mp4|aiff|alac)$/i,"").replace(/[_]+/g," ").replace(/\s+/g," ").trim(); }
+export function stripAudioExtension(fileName = "") { return normalizeUiText(fileName).replace(/\.(mp3|mp2|mp1|mpa|flac|fla|wav|m4a|m4b|m4r|aac|alac|ogg|oga|opus|spx|webm|mp4|aiff|aif|aifc|ape|wv|mpc|mp\+|mpp|tta|tak|wma|asf|dsf|dff|mka|ac3|eac3|dts|caf|au|snd|amr|3ga|w64|rf64|bwf|shn)$/i,"").replace(/[_]+/g," ").replace(/\s+/g," ").trim(); }
 export function stripTrackNumber(text:string){return collapseSpaces(text.replace(/^\s*(?:track\s*)?\d{1,3}\s*[.\-_)]+\s*/i,"").replace(/^\s*cd\s*\d+\s*[.\-_)]+\s*/i,""));}
 export function stripDuplicateCopySuffix(text:string){let next=text;for(let i=0;i<5;i+=1){const cleaned=next.replace(/\s*\((?:copy|duplicate|\d+)\)\s*$/gi,"").replace(/\s*\[(?:copy|duplicate|\d+)\]\s*$/gi,"").replace(/\s+-\s+copy\s*$/gi,"").replace(/\s+copy\s*$/gi,"").trim();if(cleaned===next)break;next=cleaned;}return next;}
 // Compile global replace patterns once. String.replace resets lastIndex for global regexes.

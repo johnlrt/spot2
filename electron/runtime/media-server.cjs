@@ -4,6 +4,7 @@ const fs = require("node:fs");
 const crypto = require("node:crypto");
 const { pathToFileURL } = require("node:url");
 const { MEDIA_PROTOCOL } = require("./protocols.cjs");
+const { AUDIO_EXTENSIONS, audioContentTypeForExtension, needsAlwaysTranscode } = require("../audio-formats.cjs");
 
 const MEDIA_PROTOCOL_HOST = "file";
 const MEDIA_SERVER_HOST = "127.0.0.1";
@@ -13,7 +14,7 @@ const MEDIA_TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
 // evicted while the initial library payload is still being shaped.
 const MEDIA_TOKEN_MAX_ENTRIES = 20000;
 const MEDIA_TOKEN_PRUNE_INTERVAL_MS = 60 * 1000;
-const MEDIA_EXTENSIONS = new Set([".mp3", ".wav", ".ogg", ".flac", ".m4a", ".aac", ".opus", ".aiff", ".aif", ".png", ".jpg", ".jpeg", ".webp", ".gif"]);
+const MEDIA_EXTENSIONS = new Set([...AUDIO_EXTENSIONS, ".png", ".jpg", ".jpeg", ".webp", ".gif"]);
 
 function parseMediaByteRange(rawHeader, total) {
   const match = /^bytes=(\d*)-(\d*)$/i.exec(String(rawHeader || "").trim());
@@ -32,7 +33,7 @@ function parseMediaByteRange(rawHeader, total) {
 }
 
 
-function createMediaServerRuntime({ protocol, net, getFileInfoCached, fileExists, now = Date.now }) {
+function createMediaServerRuntime({ protocol, net, getFileInfoCached, fileExists, audioEngine = null, playbackEngine = null, now = Date.now }) {
   if (!protocol || !net) throw new Error("media server runtime requires Electron protocol and net");
   if (typeof getFileInfoCached !== "function" || typeof fileExists !== "function") {
     throw new Error("media server runtime requires file info helpers");
@@ -55,17 +56,11 @@ function createMediaServerRuntime({ protocol, net, getFileInfoCached, fileExists
 
   function contentTypeForFile(filePath) {
     const ext = path.extname(String(filePath || "")).toLowerCase();
-    if (ext === ".mp3") return "audio/mpeg";
-    if (ext === ".wav") return "audio/wav";
-    if (ext === ".ogg" || ext === ".opus") return "audio/ogg";
-    if (ext === ".flac") return "audio/flac";
-    if (ext === ".m4a" || ext === ".aac") return "audio/mp4";
-    if (ext === ".aiff" || ext === ".aif") return "audio/aiff";
     if (ext === ".png") return "image/png";
     if (ext === ".jpg" || ext === ".jpeg") return "image/jpeg";
     if (ext === ".webp") return "image/webp";
     if (ext === ".gif") return "image/gif";
-    return "application/octet-stream";
+    return audioContentTypeForExtension(ext);
   }
 
   function isAllowedMediaFile(filePath) {
@@ -80,12 +75,13 @@ function createMediaServerRuntime({ protocol, net, getFileInfoCached, fileExists
     res.setHeader("Cross-Origin-Resource-Policy", "cross-origin");
     res.setHeader("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
     res.setHeader("Access-Control-Allow-Headers", "Range, Content-Type");
+    res.setHeader("Access-Control-Expose-Headers", "X-Localtify-Sample-Rate, X-Localtify-Channels, X-Localtify-Sample-Format");
   }
 
-  function addMediaResponseHeaders(res, filePath) {
+  function addMediaResponseHeaders(res, filePath, versioned = false) {
     addCorsHeaders(res);
     res.setHeader("Accept-Ranges", "bytes");
-    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("Cache-Control", versioned ? "private, max-age=300" : "no-store");
     res.setHeader("Content-Type", contentTypeForFile(filePath));
   }
 
@@ -174,7 +170,8 @@ function createMediaServerRuntime({ protocol, net, getFileInfoCached, fileExists
   }
 
   function streamMediaFile(res, filePath, range) {
-    const stream = fs.createReadStream(filePath, range);
+    const streamOptions = range ? { ...range, highWaterMark: 256 * 1024 } : { highWaterMark: 256 * 1024 };
+    const stream = fs.createReadStream(filePath, streamOptions);
     const cancel = () => stream.destroy();
     res.once("close", cancel);
     stream.once("close", () => res.removeListener("close", cancel));
@@ -182,7 +179,7 @@ function createMediaServerRuntime({ protocol, net, getFileInfoCached, fileExists
     stream.pipe(res);
   }
 
-  function sendMediaFile(req, res, filePath) {
+  function sendMediaFile(req, res, filePath, versioned = false) {
     addCorsHeaders(res);
     if (!filePath || !path.isAbsolute(filePath) || !fileExists(filePath)) {
       res.writeHead(404, { "content-type": "text/plain; charset=utf-8" });
@@ -197,7 +194,7 @@ function createMediaServerRuntime({ protocol, net, getFileInfoCached, fileExists
       return;
     }
 
-    addMediaResponseHeaders(res, filePath);
+    addMediaResponseHeaders(res, filePath, versioned);
     if (req.method === "OPTIONS") {
       res.writeHead(204);
       res.end();
@@ -256,14 +253,44 @@ function createMediaServerRuntime({ protocol, net, getFileInfoCached, fileExists
             res.end("media access denied");
             return;
           }
-          const token = decodeURIComponent(requestUrl.pathname.replace(/^\/media\/?/, "").replace(/^\/+/, "").split("/")[0] || "");
+          const isPcmRoute = requestUrl.pathname.startsWith("/pcm/");
+          const tokenPrefix = isPcmRoute ? /^\/pcm\/?/ : /^\/media\/?/;
+          const token = decodeURIComponent(requestUrl.pathname.replace(tokenPrefix, "").replace(/^\/+/, "").split("/")[0] || "");
           const filePath = resolveMediaToken(token);
           if (!filePath) {
             res.writeHead(404, { "content-type": "text/plain; charset=utf-8" });
             res.end("media token expired or not found");
             return;
           }
-          sendMediaFile(req, res, filePath);
+          if (isPcmRoute) {
+            if (!playbackEngine) {
+              res.writeHead(503, { "content-type": "text/plain; charset=utf-8" });
+              res.end("pcm playback engine unavailable");
+              return;
+            }
+            const startSeconds = Math.max(0, Number(requestUrl.searchParams.get("start")) || 0);
+            playbackEngine.streamPcm(req, res, filePath, { startSeconds });
+            return;
+          }
+          const versioned = requestUrl.searchParams.has("v");
+          const forceTranscode = requestUrl.searchParams.get("transcode") === "1";
+          if (audioEngine && (forceTranscode || needsAlwaysTranscode(filePath))) {
+            void audioEngine.streamTranscodedMedia(req, res, filePath, {
+              forceTranscode,
+              parseMediaByteRange,
+              fallbackDirect: () => sendMediaFile(req, res, filePath, versioned)
+            }).catch((error) => {
+              console.log("[localtify transcode stream error]", error?.message || error);
+              if (!res.headersSent) {
+                res.writeHead(500, { "content-type": "text/plain; charset=utf-8" });
+                res.end("media transcode failed");
+              } else {
+                res.destroy();
+              }
+            });
+            return;
+          }
+          sendMediaFile(req, res, filePath, versioned);
         } catch (error) {
           console.log("[localtify media server request error]", error?.message || error);
           res.writeHead(500, { "content-type": "text/plain; charset=utf-8" });
@@ -303,6 +330,8 @@ function createMediaServerRuntime({ protocol, net, getFileInfoCached, fileExists
     ++startGeneration;
     cancelStart?.();
     cancelStart = null;
+    audioEngine?.stop?.();
+    playbackEngine?.stopAll?.();
     const server = mediaServer;
     mediaServer = null;
     mediaServerPort = 0;
@@ -335,12 +364,22 @@ function createMediaServerRuntime({ protocol, net, getFileInfoCached, fileExists
     });
   }
 
-  function safeMediaUrl(filePath) {
+  function safeMediaUrl(filePath, options = {}) {
     const tokenInfo = createMediaToken(filePath);
     if (!tokenInfo) return "";
     if (!mediaServerPort) return MEDIA_PROTOCOL + "://" + MEDIA_PROTOCOL_HOST + "/" + tokenInfo.token;
-    return "http://" + MEDIA_SERVER_HOST + ":" + mediaServerPort + "/media/" +
+    const baseUrl = "http://" + MEDIA_SERVER_HOST + ":" + mediaServerPort + "/media/" +
       encodeURIComponent(tokenInfo.token) + "?t=" + mediaServerToken + "&v=" + encodeURIComponent(tokenInfo.version);
+    return options?.transcode ? baseUrl + "&transcode=1" : baseUrl;
+  }
+
+  function safePcmUrl(filePath, startSeconds = 0) {
+    const tokenInfo = createMediaToken(filePath);
+    if (!tokenInfo || !mediaServerPort) return "";
+    const safeStart = Number.isFinite(startSeconds) && startSeconds > 0 ? startSeconds : 0;
+    const baseUrl = "http://" + MEDIA_SERVER_HOST + ":" + mediaServerPort + "/pcm/" +
+      encodeURIComponent(tokenInfo.token) + "?t=" + mediaServerToken + "&v=" + encodeURIComponent(tokenInfo.version);
+    return safeStart > 0 ? `${baseUrl}&start=${encodeURIComponent(safeStart.toFixed(6))}` : baseUrl;
   }
 
   return {
@@ -349,6 +388,7 @@ function createMediaServerRuntime({ protocol, net, getFileInfoCached, fileExists
     stop,
     registerProtocol,
     safeMediaUrl,
+    safePcmUrl,
     getMediaFileVersion,
     clearTokens,
     getPort: () => mediaServerPort

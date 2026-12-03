@@ -48,15 +48,49 @@ export function createCrossfadePlayback(runtime: Runtime, options: CrossfadeOpti
     try {
       if (audio.src !== handoffUrl) {
         audio.src = handoffUrl;
+        audio.preload = "auto";
+        audio.load();
+      } else {
+        audio.preload = "auto";
       }
 
-      audio.currentTime = Math.max(0, handoffTime);
+      if (audio.readyState < 2) {
+        await new Promise<void>((resolve) => {
+          let settled = false;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            window.clearTimeout(timer);
+            audio.removeEventListener("canplay", finish);
+            audio.removeEventListener("loadeddata", finish);
+            audio.removeEventListener("error", finish);
+            resolve();
+          };
+          const timer = window.setTimeout(finish, 600);
+          audio.addEventListener("canplay", finish, { once: true });
+          audio.addEventListener("loadeddata", finish, { once: true });
+          audio.addEventListener("error", finish, { once: true });
+        });
+      }
+      if (!ownsHandoff()) return;
+
+      const liveHandoffTime = Number.isFinite(nextAudio.currentTime) ? nextAudio.currentTime : handoffTime;
+      crossfadeHandoffRef.current = {
+        songId: target.song.id,
+        url: handoffUrl,
+        time: liveHandoffTime,
+        volume: safeVolume
+      };
+      audio.currentTime = Math.max(0, liveHandoffTime);
       setAudioElementVolume(audio, 0);
       applyPlaybackRateSettings(audio);
-      audio.preload = settings.gaplessPlayback ? "auto" : "metadata";
 
       await audio.play();
       if (!ownsHandoff()) return;
+      const syncedTime = Number.isFinite(nextAudio.currentTime) ? nextAudio.currentTime : liveHandoffTime;
+      if (Math.abs(audio.currentTime - syncedTime) > 0.12) {
+        try { audio.currentTime = Math.max(0, syncedTime); } catch {}
+      }
 
       commitAutoTransitionTarget(target);
 

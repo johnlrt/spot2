@@ -42,30 +42,32 @@ export class PlaybackUrlCache {
 type ResolveOptions = {
   sourceKey: string;
   force: boolean;
+  transcode?: boolean;
   cache: PlaybackUrlCache;
   pending: Map<string, Promise<PlaybackUrlResult>>;
-  resolver?: (payload: { songId: string; filePath: string; fallbackUrl: string; force: boolean }) => Promise<PlaybackUrlResult>;
+  resolver?: (payload: { songId: string; filePath: string; fallbackUrl: string; force: boolean; transcode?: boolean }) => Promise<PlaybackUrlResult>;
   onMissing: (song: Song, sourceKey: string) => void;
 };
 
 /** Shared request ownership; invalidation or forced refresh supersedes older IPC responses. */
-export async function resolveCachedPlaybackUrl(song: Song | null | undefined, { sourceKey, force, cache, pending, resolver, onMissing }: ResolveOptions): Promise<PlaybackUrlResult> {
+export async function resolveCachedPlaybackUrl(song: Song | null | undefined, { sourceKey, force, transcode = false, cache, pending, resolver, onMissing }: ResolveOptions): Promise<PlaybackUrlResult> {
   if (!song) return { ok: false, fileExists: false, error: "missing song" };
   const filePath = String(song.filePath || "");
   if (!sourceKey) return { ok: false, fileExists: false, error: "missing file path" };
   if (song.fileExists === false && !force) return { ok: false, fileExists: false, error: "file marked missing" };
 
-  const forceKey = `${sourceKey}:force`;
+  const forceKey = `${sourceKey}:force${transcode ? ":transcode" : ""}`;
   const normalKey = `${sourceKey}:normal`;
-  const pendingKey = force ? forceKey : normalKey;
+  const pendingKey = force || transcode ? forceKey : normalKey;
   const forced = pending.get(forceKey);
   if (forced) return forced;
-  if (force) { pending.delete(normalKey); cache.delete(sourceKey); }
+  if (force || transcode) { pending.delete(normalKey); cache.delete(sourceKey); }
   const existing = pending.get(pendingKey);
   if (existing) return existing;
   const cached = cache.get(sourceKey);
-  if (!force && cached?.url && cached.fileExists) {
+  if (!force && !transcode && cached?.url && cached.fileExists) {
     return { ok: true, url: cached.url, filePath, fileExists: true, sizeBytes: cached.sizeBytes, mtimeMs: cached.mtimeMs,
+      transcoded: cached.transcoded, codec: cached.codec,
       cacheTtlMs: Math.max(0, Math.min(PLAYBACK_URL_CACHE_TTL_MS, cached.ttlMs ?? PLAYBACK_URL_CACHE_TTL_MS) - (Date.now() - cached.checkedAt)) };
   }
   if (typeof resolver !== "function") {
@@ -76,7 +78,7 @@ export async function resolveCachedPlaybackUrl(song: Song | null | undefined, { 
 
   const staleResult = (): PlaybackUrlResult => ({ ok: false, filePath, error: "playback source changed" });
   const request: Promise<PlaybackUrlResult> = Promise.resolve().then(() => resolver({
-    songId: song.id, filePath, fallbackUrl: song.url || "", force
+    songId: song.id, filePath, fallbackUrl: song.url || "", force: force || transcode, ...(transcode ? { transcode: true } : {})
   })).then((result): PlaybackUrlResult => {
     if (pending.get(pendingKey) !== request) return staleResult();
     const fileExists = typeof result?.fileExists === "boolean" ? result.fileExists :
@@ -87,11 +89,14 @@ export async function resolveCachedPlaybackUrl(song: Song | null | undefined, { 
       const entry: PlaybackUrlCacheEntry = {
         url: String(result.url), checkedAt: Date.now(), fileExists: true, ttlMs,
         sizeBytes: typeof result.sizeBytes === "number" ? result.sizeBytes : undefined,
-        mtimeMs: typeof result.mtimeMs === "number" ? result.mtimeMs : undefined
+        mtimeMs: typeof result.mtimeMs === "number" ? result.mtimeMs : undefined,
+        transcoded: Boolean(result.transcoded),
+        codec: typeof result.codec === "string" ? result.codec : undefined
       };
       if (ttlMs > 0) cache.set(sourceKey, entry);
       return { ok: true, url: entry.url, filePath: result.filePath || filePath, fileExists: true,
-        sizeBytes: entry.sizeBytes, mtimeMs: entry.mtimeMs, cacheTtlMs: ttlMs };
+        sizeBytes: entry.sizeBytes, mtimeMs: entry.mtimeMs, cacheTtlMs: ttlMs,
+        transcoded: entry.transcoded, codec: entry.codec };
     }
     cache.delete(sourceKey);
     if ((result?.fileExists === false || result?.exists === false) && song.id) onMissing(song, sourceKey);

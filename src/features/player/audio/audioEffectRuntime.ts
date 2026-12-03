@@ -87,6 +87,7 @@ export class AudioEffectRuntime {
   private feedback: GainNode | null = null;
   private filter: BiquadFilterNode | null = null;
   private graphConnected = false;
+  private wetConnected = false;
   private analyserConnected = false;
   private readonly parameterTargets = new WeakMap<AudioParam, number>();
 
@@ -101,11 +102,12 @@ export class AudioEffectRuntime {
 
     const profile = this.applyTransport(audio, input);
 
-    const needsGraph = profile.wetGain > 0.001 || Boolean(this.source);
+    const needsWetGraph = profile.wetGain > 0.001;
+    const needsGraph = needsWetGraph || Boolean(this.source);
     if (!needsGraph) return profile;
 
     try {
-      const context = this.ensureGraph(audio);
+      const context = this.ensureGraph(audio, needsWetGraph);
       const now = context.currentTime;
       this.setAudioParam(this.dryGain?.gain, profile.dryGain, now);
       this.setAudioParam(this.wetGain?.gain, profile.wetGain, now);
@@ -120,13 +122,35 @@ export class AudioEffectRuntime {
     return profile;
   }
 
+  peekAnalyser(): AnalyserSnapshot | null {
+    const context = this.context;
+    if (!this.source || !context || context.state !== "running") return null;
+    try {
+      if (!this.analyser) {
+        this.analyser = context.createAnalyser();
+        this.analyser.fftSize = 128;
+        this.analyser.smoothingTimeConstant = 0.88;
+        this.analyserData = new Uint8Array(this.analyser.frequencyBinCount);
+      }
+      if (!this.analyserConnected) {
+        this.source.connect(this.analyser);
+        this.analyserConnected = true;
+      }
+      return this.analyser && this.analyserData
+        ? { analyser: this.analyser, data: this.analyserData }
+        : null;
+    } catch {
+      return null;
+    }
+  }
+
   ensureAnalyser(audio: HTMLAudioElement | null | undefined, input: AudioEffectProfileInput): AnalyserSnapshot | null {
     if (!audio) return null;
 
     const profile = this.apply(audio, input);
 
     try {
-      const context = this.ensureGraph(audio);
+      const context = this.ensureGraph(audio, profile.wetGain > 0.001);
       if (!this.analyser) {
         this.analyser = context.createAnalyser();
         this.analyser.fftSize = 128;
@@ -185,7 +209,7 @@ export class AudioEffectRuntime {
       null;
   }
 
-  private ensureGraph(audio: HTMLAudioElement) {
+  private ensureGraph(audio: HTMLAudioElement, withWet = true) {
     const AudioContextCtor = this.getAudioContextConstructor();
     if (!AudioContextCtor) throw new Error("Web Audio is unavailable");
 
@@ -209,27 +233,38 @@ export class AudioEffectRuntime {
     const context = this.context;
     if (!this.source) this.source = context.createMediaElementSource(audio);
     if (!this.dryGain) this.dryGain = context.createGain();
-    if (!this.wetGain) this.wetGain = context.createGain();
-    if (!this.delay) this.delay = context.createDelay(1.5);
-    if (!this.feedback) this.feedback = context.createGain();
-    if (!this.filter) {
-      this.filter = context.createBiquadFilter();
-      this.filter.type = "lowpass";
-      this.filter.Q.value = 0.35;
-    }
-
     if (!this.graphConnected) {
       this.source.connect(this.dryGain);
       this.dryGain.connect(context.destination);
-
-      this.source.connect(this.delay);
-      this.delay.connect(this.filter);
-      this.filter.connect(this.wetGain);
-      this.wetGain.connect(context.destination);
-
-      this.delay.connect(this.feedback);
-      this.feedback.connect(this.delay);
       this.graphConnected = true;
+    }
+
+    if (withWet) {
+      if (!this.wetGain) this.wetGain = context.createGain();
+      if (!this.delay) this.delay = context.createDelay(1.5);
+      if (!this.feedback) this.feedback = context.createGain();
+      if (!this.filter) {
+        this.filter = context.createBiquadFilter();
+        this.filter.type = "lowpass";
+        this.filter.Q.value = 0.35;
+      }
+      if (!this.wetConnected) {
+        this.source.connect(this.delay);
+        this.delay.connect(this.filter);
+        this.filter.connect(this.wetGain);
+        this.wetGain.connect(context.destination);
+
+        this.delay.connect(this.feedback);
+        this.feedback.connect(this.delay);
+        this.wetConnected = true;
+      }
+    } else if (this.wetConnected) {
+      try { if (this.delay) this.source.disconnect(this.delay); } catch {}
+      try { this.delay?.disconnect(); } catch {}
+      try { this.filter?.disconnect(); } catch {}
+      try { this.feedback?.disconnect(); } catch {}
+      try { this.wetGain?.disconnect(); } catch {}
+      this.wetConnected = false;
     }
 
     return context;
@@ -253,6 +288,7 @@ export class AudioEffectRuntime {
     this.feedback = null;
     this.filter = null;
     this.graphConnected = false;
+    this.wetConnected = false;
     this.analyserConnected = false;
   }
 

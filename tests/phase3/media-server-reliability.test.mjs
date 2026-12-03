@@ -10,6 +10,12 @@ const require = createRequire(import.meta.url);
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const { createMediaServerRuntime, MEDIA_TOKEN_MAX_ENTRIES, MEDIA_TOKEN_TTL_MS, parseMediaByteRange } =
   require(path.join(root, "electron", "runtime", "media-server.cjs"));
+const { AUDIO_EXTENSIONS, isAudioFilePath } = require(path.join(root, "electron", "audio-formats.cjs"));
+const { buildWavHeader, createAudioDecodeEngine, parseProbeOutput } =
+  require(path.join(root, "electron", "runtime", "audio-engine.cjs"));
+const { createPlaybackEngine, PCM_SAMPLE_RATE, PCM_CHANNELS } =
+  require(path.join(root, "electron", "runtime", "playback-engine.cjs"));
+const { execFileSync } = require("node:child_process");
 
 function makeRuntime(options = {}) {
   const handled = new Map();
@@ -254,4 +260,318 @@ test("abandoned loopback transfers close their source file streams", async (t) =
   finally {clearTimeout(timeout);}
   assert.ok(stream.destroyed);
   assert.ok(stream.bytesRead < 64 * 1024 * 1024);
+});
+
+test("universal audio format registry matches main process isAudioFile and rejects non-audio", () => {
+  const main = fs.readFileSync(path.join(root, "electron", "main.cjs"), "utf8");
+  const match = main.match(/function isAudioFile\(filePath\) \{([^}]+)\}/);
+  assert.ok(match);
+  const mainIsAudioFile = new Function("filePath", match[1]);
+
+  for (const ext of AUDIO_EXTENSIONS) {
+    const sample = `track${ext}`;
+    assert.equal(isAudioFilePath(sample), true, `registry should accept ${sample}`);
+    assert.equal(mainIsAudioFile(sample), true, `main isAudioFile should accept ${sample}`);
+    assert.equal(mainIsAudioFile(sample.toUpperCase()), true, `main isAudioFile should accept uppercase ${sample}`);
+  }
+  for (const bad of ["archive.zip", "notes.txt", "player.exe", "cover.png"]) {
+    assert.equal(isAudioFilePath(bad), false, bad);
+    assert.equal(mainIsAudioFile(bad), false, bad);
+  }
+});
+
+test("audio decode engine builds valid WAV headers, parses probes, and degrades safely without FFmpeg", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "localtify-audio-engine-fallback-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const aiff = path.join(dir, "sample.aiff");
+  fs.writeFileSync(aiff, "FORM0000AIFF");
+
+  const header = buildWavHeader({ sampleRate: 48000, channels: 2, bitsPerSample: 24, dataBytes: 14400 });
+  assert.equal(header.length, 44);
+  assert.equal(header.toString("ascii", 0, 4), "RIFF");
+  assert.equal(header.toString("ascii", 8, 12), "WAVE");
+  assert.equal(header.readUInt16LE(22), 2);
+  assert.equal(header.readUInt32LE(24), 48000);
+  assert.equal(header.readUInt16LE(34), 24);
+  assert.equal(header.readUInt32LE(40), 14400);
+
+  const parsed = parseProbeOutput("Duration: 00:03:21.50, start: 0.000000\nStream #0:0(eng): Audio: alac (alac / 0x63616C61), 44100 Hz, stereo, s16p, 912 kb/s");
+  assert.equal(parsed.codec, "alac");
+  assert.equal(parsed.sampleRate, 44100);
+  assert.equal(parsed.channels, 2);
+  assert.ok(Math.abs(parsed.durationSeconds - 201.5) < 0.01);
+
+  const engine = createAudioDecodeEngine({
+    getFfmpegPath: () => null,
+    cacheDir: path.join(dir, "cache"),
+    fileExists: fs.existsSync,
+    getFileInfoCached: (filePath) => {
+      try {
+        const s = fs.statSync(filePath);
+        return { exists: true, isFile: s.isFile(), size: s.size, mtimeMs: s.mtimeMs };
+      } catch {
+        return { exists: false, isFile: false, size: 0, mtimeMs: 0 };
+      }
+    }
+  });
+
+  const missing = await engine.inspectTrack(path.join(dir, "missing.ape"));
+  assert.equal(missing.ok, false);
+  assert.equal(missing.exists, false);
+
+  const noFfmpeg = await engine.inspectTrack(aiff);
+  assert.equal(noFfmpeg.ok, false);
+  assert.equal(noFfmpeg.fallbackDirect, true);
+  assert.equal(noFfmpeg.needsTranscode, false);
+  engine.stop();
+});
+
+test("audio decode engine probes ALAC vs AAC and streams byte-range WAV via media server", async (t) => {
+  let ffmpegPath = null;
+  try {
+    ffmpegPath = require("ffmpeg-static");
+  } catch {
+    ffmpegPath = null;
+  }
+  if (!ffmpegPath || !fs.existsSync(ffmpegPath)) {
+    try {
+      execFileSync("ffmpeg", ["-version"], { stdio: "ignore" });
+      ffmpegPath = "ffmpeg";
+    } catch {
+      t.skip("No FFmpeg binary available for real decode integration test");
+      return;
+    }
+  }
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "localtify-audio-engine-live-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const aiff = path.join(dir, "tone.aiff");
+  const alac = path.join(dir, "tone-alac.m4a");
+  const aac = path.join(dir, "tone-aac.m4a");
+  const wv = path.join(dir, "tone.wv");
+
+  execFileSync(ffmpegPath, ["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=1.2", "-c:a", "pcm_s16be", aiff]);
+  execFileSync(ffmpegPath, ["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=1.2", "-c:a", "alac", alac]);
+  execFileSync(ffmpegPath, ["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=1.2", "-c:a", "aac", aac]);
+  execFileSync(ffmpegPath, ["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=1.2", "-c:a", "wavpack", wv]);
+
+  const cacheDir = path.join(dir, "cache");
+  const audioEngine = createAudioDecodeEngine({
+    getFfmpegPath: () => ffmpegPath,
+    cacheDir,
+    fileExists: (p) => p === "ffmpeg" || fs.existsSync(p),
+    getFileInfoCached: (filePath) => {
+      try {
+        const s = fs.statSync(filePath);
+        return { exists: true, isFile: s.isFile(), size: s.size, mtimeMs: s.mtimeMs };
+      } catch {
+        return { exists: false, isFile: false, size: 0, mtimeMs: 0 };
+      }
+    }
+  });
+  const { runtime } = makeRuntime({ audioEngine });
+  t.after(() => runtime.stop());
+  assert.equal(await runtime.start(), true);
+
+  const aacProbe = await audioEngine.inspectTrack(aac);
+  assert.equal(aacProbe.ok, true);
+  assert.equal(aacProbe.needsTranscode, false);
+
+  const alacProbe = await audioEngine.inspectTrack(alac);
+  assert.equal(alacProbe.ok, true);
+  assert.equal(alacProbe.needsTranscode, true);
+  assert.equal(alacProbe.codec, "alac");
+
+  const wvProbe = await audioEngine.inspectTrack(wv);
+  assert.equal(wvProbe.ok, true);
+  assert.equal(wvProbe.needsTranscode, true);
+
+  const aiffUrl = runtime.safeMediaUrl(aiff);
+  const fullRes = await fetch(aiffUrl);
+  assert.equal(fullRes.status, 200);
+  assert.equal(fullRes.headers.get("content-type"), "audio/wav");
+  assert.equal(fullRes.headers.get("accept-ranges"), "bytes");
+  const fullBuf = Buffer.from(await fullRes.arrayBuffer());
+  assert.equal(fullBuf.toString("ascii", 0, 4), "RIFF");
+  assert.equal(fullBuf.toString("ascii", 8, 12), "WAVE");
+  assert.equal(fullBuf.length, Number(fullRes.headers.get("content-length")));
+
+  const alacUrl = runtime.safeMediaUrl(alac, { transcode: true });
+  const rangeRes = await fetch(alacUrl, { headers: { Range: "bytes=44-4095" } });
+  assert.equal(rangeRes.status, 206);
+  assert.equal(rangeRes.headers.get("content-type"), "audio/wav");
+  const rangeBuf = Buffer.from(await rangeRes.arrayBuffer());
+  assert.equal(rangeBuf.length, 4052);
+
+  const badRange = await fetch(alacUrl, { headers: { Range: "bytes=999999999-" } });
+  assert.equal(badRange.status, 416);
+  await badRange.arrayBuffer();
+
+  // Wait briefly for atomic cache rename and verify zero lingering FFmpeg child processes.
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(audioEngine.getActiveProcessCount(), 0);
+  assert.ok(fs.readdirSync(cacheDir).some((name) => name.endsWith(".wav")));
+});
+
+test("playback engine reports unavailable without FFmpeg and rejects invalid inputs", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "localtify-pcm-engine-fallback-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const wav = path.join(dir, "sample.wav");
+  const txt = path.join(dir, "notes.txt");
+  fs.writeFileSync(wav, "RIFF0000WAVE");
+  fs.writeFileSync(txt, "plain text");
+
+  const engine = createPlaybackEngine({
+    getFfmpegPath: () => null,
+    fileExists: fs.existsSync,
+    getFileInfoCached: (p) => {
+      try {
+        const s = fs.statSync(p);
+        return { exists: true, isFile: s.isFile(), size: s.size, mtimeMs: s.mtimeMs };
+      } catch {
+        return { exists: false, isFile: false, size: 0, mtimeMs: 0 };
+      }
+    },
+    isAudioFile: isAudioFilePath
+  });
+
+  const status = engine.getStatus();
+  assert.equal(status.ok, true);
+  assert.equal(status.engine, "localtify-pcm");
+  assert.equal(status.available, false);
+  assert.equal(status.sampleRate, PCM_SAMPLE_RATE);
+  assert.equal(status.channels, PCM_CHANNELS);
+
+  const rel = await engine.openTrack("relative.wav");
+  assert.equal(rel.ok, false);
+  const missing = await engine.openTrack(path.join(dir, "missing.mp3"));
+  assert.equal(missing.ok, false);
+  assert.equal(missing.fileExists, false);
+  const badType = await engine.openTrack(txt);
+  assert.equal(badType.ok, false);
+  const noFfmpeg = await engine.openTrack(wav);
+  assert.equal(noFfmpeg.ok, false);
+  assert.equal(noFfmpeg.available, false);
+  engine.stopAll();
+});
+
+test("playback engine streams Float32 stereo PCM across formats with seek, auth, and abort cleanup", async (t) => {
+  let ffmpegPath = null;
+  try {
+    ffmpegPath = require("ffmpeg-static");
+  } catch {
+    ffmpegPath = null;
+  }
+  if (!ffmpegPath || !fs.existsSync(ffmpegPath)) {
+    try {
+      execFileSync("ffmpeg", ["-version"], { stdio: "ignore" });
+      ffmpegPath = "ffmpeg";
+    } catch {
+      t.skip("No FFmpeg binary available for live PCM playback engine test");
+      return;
+    }
+  }
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "localtify-pcm-engine-live-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const fixtures = [
+    ["flac", path.join(dir, "tone.flac"), ["-c:a", "flac"]],
+    ["mp3", path.join(dir, "tone.mp3"), ["-c:a", "libmp3lame", "-b:a", "192k"]],
+    ["wav", path.join(dir, "tone.wav"), ["-c:a", "pcm_s16le"]],
+    ["aiff", path.join(dir, "tone.aiff"), ["-c:a", "pcm_s16be"]],
+    ["alac", path.join(dir, "tone-alac.m4a"), ["-c:a", "alac"]],
+    ["wv", path.join(dir, "tone.wv"), ["-c:a", "wavpack"]]
+  ];
+
+  for (const [, filePath, codecArgs] of fixtures) {
+    execFileSync(ffmpegPath, [
+      "-hide_banner", "-loglevel", "error", "-y",
+      "-f", "lavfi", "-i", "sine=frequency=440:duration=1.2",
+      "-ar", "44100", "-ac", "2", ...codecArgs, filePath
+    ]);
+  }
+
+  const playbackEngine = createPlaybackEngine({
+    getFfmpegPath: () => ffmpegPath,
+    fileExists: (p) => p === "ffmpeg" || fs.existsSync(p),
+    getFileInfoCached: (filePath) => {
+      try {
+        const s = fs.statSync(filePath);
+        return { exists: true, isFile: s.isFile(), size: s.size, mtimeMs: s.mtimeMs };
+      } catch {
+        return { exists: false, isFile: false, size: 0, mtimeMs: 0 };
+      }
+    },
+    isAudioFile: isAudioFilePath
+  });
+
+  const { runtime } = makeRuntime({ playbackEngine });
+  t.after(() => runtime.stop());
+  assert.equal(await runtime.start(), true);
+  assert.equal(playbackEngine.getStatus().available, true);
+
+  let fullFlacBytes = 0;
+  for (const [label, filePath] of fixtures) {
+    const opened = await playbackEngine.openTrack(filePath);
+    assert.equal(opened.ok, true, `${label}: openTrack succeeded`);
+    assert.equal(opened.sampleRate, 48000);
+    assert.equal(opened.channels, 2);
+    assert.ok(opened.duration > 0.9, `${label}: probed duration > 0.9s`);
+
+    const pcmUrl = runtime.safePcmUrl(filePath);
+    assert.match(pcmUrl, /\/pcm\//);
+    const res = await fetch(pcmUrl);
+    assert.equal(res.status, 200, `${label}: PCM stream returned 200`);
+    assert.equal(res.headers.get("x-localtify-sample-rate"), "48000");
+    assert.equal(res.headers.get("x-localtify-channels"), "2");
+    assert.equal(res.headers.get("x-localtify-sample-format"), "f32le");
+
+    const buf = Buffer.from(await res.arrayBuffer());
+    assert.equal(buf.length % 8, 0, `${label}: byte length aligned to 8-byte stereo f32le frames`);
+    assert.ok(buf.length > 48000 * 8 * 0.8, `${label}: received substantial PCM audio`);
+
+    const f32 = new Float32Array(buf.buffer, buf.byteOffset, buf.byteLength / 4);
+    let peak = 0;
+    for (let i = 0; i < Math.min(f32.length, 48000); i++) {
+      const a = Math.abs(f32[i]);
+      if (a > peak) peak = a;
+    }
+    assert.ok(peak > 0.05 && peak <= 1.1, `${label}: PCM waveform amplitude is valid (${peak})`);
+    if (label === "flac") fullFlacBytes = buf.length;
+  }
+
+  // Seek offset test (&start=0.5 should return roughly half the frames)
+  const flacPath = fixtures[0][1];
+  const seekUrl = runtime.safePcmUrl(flacPath, 0.5);
+  const seekRes = await fetch(seekUrl);
+  assert.equal(seekRes.status, 200);
+  const seekBuf = Buffer.from(await seekRes.arrayBuffer());
+  assert.ok(seekBuf.length < fullFlacBytes * 0.75, "seek stream returned remaining tail");
+  assert.ok(seekBuf.length > 48000 * 8 * 0.3, "seek stream has remaining audio");
+
+  // Auth rejection and missing token rejection
+  const forged = new URL(seekUrl);
+  forged.searchParams.set("t", "bad-token");
+  const denied = await fetch(forged);
+  assert.equal(denied.status, 403);
+  await denied.arrayBuffer();
+
+  const missingTokenUrl = new URL(seekUrl);
+  missingTokenUrl.pathname = "/pcm/nonexistent-token-12345";
+  const notFound = await fetch(missingTokenUrl);
+  assert.equal(notFound.status, 404);
+  await notFound.arrayBuffer();
+
+  // Client abort cleanup + stopAll leaves 0 active FFmpeg processes
+  const abortController = new AbortController();
+  const longPcmRes = await fetch(runtime.safePcmUrl(flacPath), { signal: abortController.signal });
+  const reader = longPcmRes.body.getReader();
+  await reader.read();
+  abortController.abort();
+  await reader.cancel().catch(() => undefined);
+  playbackEngine.stopAll();
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(playbackEngine.getActiveStreamCount(), 0);
 });

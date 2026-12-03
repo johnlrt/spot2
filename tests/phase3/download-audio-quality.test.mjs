@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 
 const require = createRequire(import.meta.url);
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
-const { _test } = require(path.join(root, "electron", "downloader.cjs"));
+const { isSupportedMediaPath, _test } = require(path.join(root, "electron", "downloader.cjs"));
 const { getBaseArgs, buildStrategies, AUDIO_FORMAT_SELECTOR, ORIGINAL_AUDIO_FORMAT_SELECTOR } = _test;
 const url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
 const argValue = (args, flag) => args[args.indexOf(flag) + 1];
@@ -59,6 +59,5 @@ test("keep-original Opus downloads import and play; nested download settings rea
   const downloads = fs.readFileSync(path.join(root, "electron", "ipc", "downloads.cjs"), "utf8");
   assert.match(downloads, /options\.autoAdd !== false/, "auto-add preference is forwarded");
   assert.match(downloads, /payload\?\.folder \?\? options\.downloadFolder/, "download folder preference is forwarded");
-  const downloader = fs.readFileSync(path.join(root, "electron", "downloader.cjs"), "utf8");
-  assert.match(downloader, /"\.opus"/, "the converter recognizes Opus imports");
+  assert.equal(isSupportedMediaPath("song.opus"), true, "the converter recognizes Opus imports");
 });

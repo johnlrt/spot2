@@ -14,6 +14,9 @@ ipcRenderer.on("window:visibility", (_event, visible) => {
 contextBridge.exposeInMainWorld("localitfy", {
   bootstrap: (options) => ipcRenderer.invoke("app:bootstrap", options),
   resolvePlaybackUrl: (payload) => ipcRenderer.invoke("playback:resolve-url", payload),
+  playbackEngineStatus: () => ipcRenderer.invoke("playback:engine-status"),
+  playbackEngineOpen: (payload) => ipcRenderer.invoke("playback:engine-open", payload),
+  playbackEngineStop: () => ipcRenderer.invoke("playback:engine-stop"),
 
   importSongs: () => ipcRenderer.invoke("library:import"),
   clearLibrary: () => ipcRenderer.invoke("library:clear"),

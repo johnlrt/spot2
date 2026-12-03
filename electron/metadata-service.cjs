@@ -3,6 +3,7 @@ const path = require("node:path");
 const crypto = require("node:crypto");
 const { execFile } = require("node:child_process");
 const { createResourceCache } = require("./runtime/resource-cache.cjs");
+const { AUDIO_EXTENSIONS } = require("./audio-formats.cjs");
 
 let serviceUserDataPath = "";
 let serviceFfmpegPath = "";
@@ -38,7 +39,6 @@ async function withParseSlot(work) {
   }
 }
 
-const AUDIO_EXTENSIONS = new Set([".mp3", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".wav", ".aiff", ".aif"]);
 const COVER_CACHE_DIR = "metadata-covers-v040";
 
 function initMetadataService(options = {}) {

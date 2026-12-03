@@ -321,6 +321,37 @@ declare global {
     sizeBytes?: number;
     mtimeMs?: number;
     cacheTtlMs?: number;
+    transcoded?: boolean;
+    codec?: string;
+    error?: string;
+  };
+
+  type LocalitfyPlaybackEngineStatus = {
+    ok: boolean;
+    engine: "localtify-pcm";
+    available: boolean;
+    sampleRate: number;
+    channels: number;
+    sampleFormat: "f32le";
+    activeStreams: number;
+    reason?: string;
+  };
+
+  type LocalitfyPlaybackEngineOpenResult = {
+    ok: boolean;
+    engine: "localtify-pcm";
+    available?: boolean;
+    fileExists?: boolean;
+    filePath?: string;
+    pcmUrl?: string;
+    duration?: number;
+    sampleRate?: number;
+    channels?: number;
+    sampleFormat?: "f32le";
+    sourceSampleRate?: number;
+    sourceChannels?: number;
+    codec?: string;
+    cacheTtlMs?: number;
     error?: string;
   };
 
@@ -448,7 +479,10 @@ declare global {
         discord?: Record<string, unknown>;
         covers?: Record<string, unknown>;
       }>;
-      resolvePlaybackUrl: (payload: { filePath: string }) => Promise<LocalitfyPlaybackUrlResult>;
+      resolvePlaybackUrl: (payload: { filePath: string; songId?: string; fallbackUrl?: string; force?: boolean; transcode?: boolean }) => Promise<LocalitfyPlaybackUrlResult>;
+      playbackEngineStatus?: () => Promise<LocalitfyPlaybackEngineStatus>;
+      playbackEngineOpen?: (payload: { filePath: string; startSeconds?: number }) => Promise<LocalitfyPlaybackEngineOpenResult>;
+      playbackEngineStop?: () => Promise<{ ok: boolean }>;
 
       importSongs: () => Promise<Song[]>;
       repairMissingMetadata: (payload?: Record<string, unknown>) => Promise<LocalitfyMetadataRepairResult>;

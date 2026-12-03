@@ -9,6 +9,7 @@ const { createDownloadJobStore } = require("./download-jobs.cjs");
 const { publishDownloadedFile, isPendingPublication } = require("./download-publication.cjs");
 const { filePathKey } = require("./runtime/path-identity.cjs");
 const { createMediaConverter } = require("./media-converter.cjs");
+const { AUDIO_EXTENSIONS } = require("./audio-formats.cjs");
 const { createYouTubeMusicSearch, isJunkVideo, exactMusicCandidate } = require("./discover/youtube-music.cjs");
 let searchMusicCatalog = createYouTubeMusicSearch();
 function setMusicCatalog(search){if(typeof search==="function")searchMusicCatalog=search;}
@@ -55,7 +56,7 @@ async function runDownloadBatch(work) {
 }
 
 const MEDIA_EXTENSIONS = new Set([
-  ".mp3", ".wav", ".ogg", ".flac", ".m4a", ".aac", ".opus", ".aiff", ".aif",
+  ...AUDIO_EXTENSIONS,
   ".mp4", ".webm", ".mkv", ".mov", ".avi", ".m4v"
 ]);
 

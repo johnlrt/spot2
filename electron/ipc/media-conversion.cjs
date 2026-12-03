@@ -1,6 +1,7 @@
 "use strict";
 
 const { convertLocalMediaFiles, isSupportedMediaPath, isDownloadFileInProgress, runDownloadOperation } = require("../downloader.cjs");
+const { AUDIO_PICKER_EXTENSIONS } = require("../audio-formats.cjs");
 
 function registerMediaConversionIpc(router, { dialog, getWindow, getDownloadDirectory, fileExists, isAudioFile, importFiles, listSongsShaped }) {
   router.handle("media:convert-pick", (event, payload) => runDownloadOperation(async () => {
@@ -9,7 +10,7 @@ function registerMediaConversionIpc(router, { dialog, getWindow, getDownloadDire
     try {
       const owner = getWindow(event);
       const options = { title: "choose videos or audio to convert", buttonLabel: "convert to mp3", defaultPath: downloadFolder,
-        properties: ["openFile", "multiSelections"], filters: [{ name: "media files", extensions: ["mp4", "webm", "mkv", "mov", "avi", "m4v", "mp3", "wav", "ogg", "flac", "m4a", "aac"] }] };
+        properties: ["openFile", "multiSelections"], filters: [{ name: "media files", extensions: ["mp4", "webm", "mkv", "mov", "avi", "m4v", ...AUDIO_PICKER_EXTENSIONS] }] };
       const picked = owner && !owner.isDestroyed() ? await dialog.showOpenDialog(owner, options) : await dialog.showOpenDialog(options);
       if (picked.canceled || !picked.filePaths.length) return { downloadFolder, conversions: [], changedCount: 0, songs: listSongsShaped() };
       const files = picked.filePaths.filter(file => fileExists(file) && isSupportedMediaPath(file) && !isDownloadFileInProgress(file));

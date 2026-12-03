@@ -74,7 +74,7 @@ function cleanTitle(title) {
     .replace(NOISE, "")
     .replace(/\s*[([](?:feat|ft|with)\.?\s[^)\]]*[)\]]/gi, "")
     .replace(/\s+(?:feat|ft)\.?\s.*$/i, "")
-    .replace(/\.(?:mp3|m4a|flac|wav|ogg|opus|aac)$/i, "")
+    .replace(/\.(?:mp3|mp2|mp1|mpa|m4a|m4b|m4r|flac|fla|wav|ogg|oga|opus|spx|aac|alac|aiff|aif|aifc|ape|wv|mpc|mp\+|mpp|tta|tak|wma|asf|dsf|dff|mka|webm|ac3|eac3|dts|caf|au|snd|amr|3ga|w64|rf64|bwf|shn)$/i, "")
     .replace(EDIT_SUFFIX, "")
     .replace(/\s+/g, " ")
     .trim();

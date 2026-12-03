@@ -43,6 +43,8 @@ export type PlaybackUrlResult = {
   sizeBytes?: number;
   mtimeMs?: number;
   cacheTtlMs?: number;
+  transcoded?: boolean;
+  codec?: string;
   error?: string;
 };
 
@@ -53,6 +55,8 @@ export type PlaybackUrlCacheEntry = {
   fileExists: boolean;
   sizeBytes?: number;
   mtimeMs?: number;
+  transcoded?: boolean;
+  codec?: string;
 };
 
 export type ImportAnimationPhase = "idle" | "scanning" | "success" | "error";
