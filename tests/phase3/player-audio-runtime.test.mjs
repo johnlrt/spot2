@@ -443,3 +443,205 @@ test("MpvPlaybackEngine starts A -> B -> C -> D on every selection, ignores stal
   ]);
   htmlEngine.destroy();
 });
+
+test("Repeat One loops >= 3 cycles on both MpvPlaybackEngine and HtmlAudioEngine fallback, preserves mode on Next, and allows advancing once off", async () => {
+  const mpvSource = read("src/features/player/engine/mpvPlaybackEngine.ts");
+  const fxSource = read("src/features/player/audio/audioEffectRuntime.ts");
+  const htmlSource = read("src/features/player/engine/htmlAudioEngine.ts");
+  const coordSource = read("src/features/player/engine/playbackTransitionCoordinator.ts");
+
+  const fxJs = ts.transpileModule(fxSource, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
+  const fxMod = { exports: {} };
+  new Function("module", "exports", "require", fxJs)(
+    fxMod,
+    fxMod.exports,
+    () => ({ clampFinite: (v, min, max) => Math.max(min, Math.min(max, v)) })
+  );
+
+  const mpvJs = ts.transpileModule(mpvSource, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
+  const mpvMod = { exports: {} };
+  new Function("module", "exports", "require", mpvJs)(
+    mpvMod,
+    mpvMod.exports,
+    (id) => id.includes("audioEffectRuntime") ? fxMod.exports : { clampFinite: (v, min, max) => Math.max(min, Math.min(max, v)) }
+  );
+  const { MpvPlaybackEngine } = mpvMod.exports;
+
+  // Part 1: MpvPlaybackEngine Repeat One
+  const mpvCommands = [];
+  let emitMpvEvent = () => undefined;
+  let mpvGen = 0;
+  const mpvBridge = {
+    mpvStatus: async () => ({ ok: true, engine: "mpv", available: true, running: true }),
+    mpvCommand: async (payload) => {
+      mpvCommands.push(payload);
+      if (payload.action === "load") return { ok: true, trackId: payload.trackId, generation: ++mpvGen, speed: payload.speed };
+      return { ok: true };
+    },
+    onMpvEvent: (cb) => {
+      emitMpvEvent = cb;
+      return () => { emitMpvEvent = () => undefined; };
+    }
+  };
+
+  let mpvEndedCount = 0;
+  const mpvEngine = new MpvPlaybackEngine({ onEnded: () => { mpvEndedCount += 1; } }, mpvBridge);
+  const mpvAudio = mpvEngine.asMediaElement();
+  mpvEngine.registerTrackUrl("http://127.0.0.1:9/media/t1", { songId: "t1", filePath: "C:\\Music\\t1.flac", duration: 100 });
+  mpvEngine.registerTrackUrl("http://127.0.0.1:9/media/t2", { songId: "t2", filePath: "C:\\Music\\t2.flac", duration: 100 });
+
+  mpvEngine.setLoopFile(true);
+  mpvAudio.src = "http://127.0.0.1:9/media/t1";
+  await mpvAudio.play();
+
+  const firstLoad = mpvCommands.find((c) => c.action === "load" && c.trackId === "t1");
+  assert.equal(firstLoad.loopFile, true);
+  // Gapless preloadNext must not queue t2 while Repeat One is active
+  assert.equal(await mpvEngine.preloadNext({ songId: "t2", filePath: "C:\\Music\\t2.flac", duration: 100 }), false);
+  assert.equal(mpvCommands.some((c) => c.action === "preloadNext"), false);
+
+  // Manual Next keeps Repeat One enabled and loads t2 with loopFile=true
+  mpvAudio.src = "http://127.0.0.1:9/media/t2";
+  await mpvAudio.play();
+  const secondLoad = mpvCommands.find((c) => c.action === "load" && c.trackId === "t2");
+  assert.equal(secondLoad.loopFile, true);
+  assert.equal(mpvEngine.getActiveSongId(), "t2");
+
+  // Disabling Repeat One mid-track sends setLoopFile=false, allows preloadNext & normal EOF
+  mpvEngine.setLoopFile(false);
+  assert.ok(mpvCommands.some((c) => c.action === "setLoopFile" && c.loopFile === false));
+  assert.equal(await mpvEngine.preloadNext({ songId: "t1", filePath: "C:\\Music\\t1.flac", duration: 100 }), true);
+  emitMpvEvent({ type: "ended", trackId: "t2", generation: mpvGen });
+  assert.equal(mpvEndedCount, 1);
+
+  // Seeking + playing after EOF reloads t2 cleanly instead of calling bare play on idle mpv
+  const loadCountBeforeReplay = mpvCommands.filter((c) => c.action === "load").length;
+  mpvAudio.currentTime = 0;
+  await mpvAudio.play();
+  assert.equal(mpvCommands.filter((c) => c.action === "load").length, loadCountBeforeReplay + 1);
+  mpvEngine.destroy();
+
+  // Part 2: HTML-audio fallback Repeat One (3 consecutive natural ended cycles -> restart at 0 -> Next keeps Repeat One -> Off advances)
+  const htmlJs = ts.transpileModule(htmlSource, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
+  const htmlMod = { exports: {} };
+  new Function("module", "exports", "require", htmlJs)(
+    htmlMod,
+    htmlMod.exports,
+    () => ({ clampFinite: (v, min, max) => Math.max(min, Math.min(max, v)) })
+  );
+  const { HtmlAudioEngine } = htmlMod.exports;
+
+  const coordJs = ts.transpileModule(coordSource, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
+  const coordMod = { exports: {} };
+  new Function("module", "exports", coordJs)(coordMod, coordMod.exports);
+  const { PlaybackTransitionCoordinator } = coordMod.exports;
+
+  const htmlListeners = new Map();
+  const plays = [];
+  const fakeEl = {
+    src: "",
+    paused: true,
+    ended: false,
+    currentTime: 0,
+    duration: 10,
+    volume: 1,
+    muted: false,
+    playbackRate: 1,
+    crossOrigin: "",
+    preload: "",
+    error: null,
+    addEventListener: (ev, fn) => {
+      if (!htmlListeners.has(ev)) htmlListeners.set(ev, new Set());
+      htmlListeners.get(ev).add(fn);
+    },
+    removeEventListener: (ev, fn) => htmlListeners.get(ev)?.delete(fn),
+    load: () => {
+      fakeEl.paused = true;
+      fakeEl.ended = false;
+    },
+    play: async () => {
+      fakeEl.paused = false;
+      fakeEl.ended = false;
+      plays.push({ src: fakeEl.src, startAt: fakeEl.currentTime });
+    },
+    pause: () => {
+      fakeEl.paused = true;
+    }
+  };
+
+  const coordinator = new PlaybackTransitionCoordinator();
+  const htmlEngine = new HtmlAudioEngine(fakeEl);
+  let repeatMode = "one";
+  let activeId = "track-a";
+  const trackOrder = ["track-a", "track-b"];
+
+  async function restartForRepeatOne() {
+    const g = coordinator.requestPlay(activeId);
+    htmlEngine.seek(0);
+    await htmlEngine.play();
+    assert.equal(coordinator.isCurrent(g, activeId), true);
+    coordinator.playing();
+  }
+
+  async function selectTrack(id) {
+    activeId = id;
+    const g = coordinator.requestPlay(id);
+    htmlEngine.load({ songId: id, url: `http://127.0.0.1:9/media/${id}`, duration: 10 });
+    await htmlEngine.play();
+    assert.equal(coordinator.isCurrent(g, id), true);
+    coordinator.playing();
+  }
+
+  let naturalEndedHandled = false;
+  htmlEngine.on("ended", () => {
+    if (!coordinator.ended(false)) return;
+    naturalEndedHandled = true;
+    if (repeatMode === "one") {
+      void restartForRepeatOne();
+    } else {
+      const idx = trackOrder.indexOf(activeId);
+      if (trackOrder[idx + 1]) void selectTrack(trackOrder[idx + 1]);
+    }
+  });
+
+  await selectTrack("track-a");
+  assert.equal(plays.length, 1);
+
+  const flushAsync = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+  for (let cycle = 1; cycle <= 3; cycle++) {
+    naturalEndedHandled = false;
+    fakeEl.currentTime = 10;
+    fakeEl.ended = true;
+    fakeEl.paused = true;
+    for (const fn of htmlListeners.get("ended") || []) fn();
+    await flushAsync();
+    assert.equal(naturalEndedHandled, true);
+    assert.equal(activeId, "track-a", `cycle ${cycle} must stay on track-a`);
+    assert.equal(fakeEl.paused, false, `cycle ${cycle} must keep playing`);
+    assert.equal(coordinator.snapshot().phase, "playing");
+    assert.equal(plays.length, 1 + cycle, `cycle ${cycle} must invoke play once`);
+    assert.equal(plays.at(-1).startAt, 0, `cycle ${cycle} must restart from position 0`);
+  }
+
+  // Manual Next preserves Repeat One and switches to track-b, which also loops
+  await selectTrack("track-b");
+  assert.equal(repeatMode, "one");
+  assert.equal(activeId, "track-b");
+  fakeEl.currentTime = 10;
+  fakeEl.ended = true;
+  for (const fn of htmlListeners.get("ended") || []) fn();
+  await flushAsync();
+  assert.equal(activeId, "track-b");
+
+  // Disabling Repeat One mid-song allows normal advance on ended
+  repeatMode = "off";
+  activeId = "track-a";
+  await selectTrack("track-a");
+  fakeEl.currentTime = 10;
+  fakeEl.ended = true;
+  for (const fn of htmlListeners.get("ended") || []) fn();
+  await flushAsync();
+  assert.equal(activeId, "track-b");
+  htmlEngine.destroy();
+});

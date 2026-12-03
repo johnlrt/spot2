@@ -1384,12 +1384,15 @@ app.whenReady().then(async () => {
             volume: payload?.volume,
             muted: payload?.muted,
             speed: payload?.speed,
-            preservesPitch: payload?.preservesPitch
+            preservesPitch: payload?.preservesPitch,
+            loopFile: payload?.loopFile
           });
         case "preloadNext":
           return await mpvEngine.preloadNext({ trackId: payload?.trackId, filePath: payload?.filePath });
         case "clearNext":
           return await mpvEngine.clearNext();
+        case "setLoopFile":
+          return await mpvEngine.setLoopFile(Boolean(payload?.loopFile));
         case "play":
           return await mpvEngine.play();
         case "pause":

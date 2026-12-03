@@ -2365,6 +2365,12 @@ function MainModeApp() {
   }, [isPlaying, settings.gaplessPlayback, currentSong?.id, playQueue, repeatMode, repeatPlaylist,
     activePlaylist, activePlaylistSongs, playableSongs, songsById, isShuffle, playbackSource, resolvePlaybackUrl]);
 
+  useEffect(() => {
+    const mpvEngine = mpvEngineRef.current;
+    if (!mpvEngine || mpvEngine.isDegraded()) return;
+    mpvEngine.setLoopFile(repeatMode === "one");
+  }, [repeatMode]);
+
   function getAutoCrossfadeSeconds() {
     return clamp(Math.max(3, Number(settings.crossfadeSeconds || 3)), 3, 6);
   }
@@ -2599,6 +2605,7 @@ function MainModeApp() {
       effectiveVolumeRef.current = safeVolume;
 
       pendingPlayRef.current = true;
+      if (usingMpvEngine) mpvEngineRef.current?.setLoopFile(repeatMode === "one");
 
       if (playerController) {
         playerController.load(buildPlayerEngineSource(song, playbackUrl.url));
@@ -3756,8 +3763,11 @@ function MainModeApp() {
     crossfadeHandoffRef.current = null;
     crossfadeMainPauseGuardRef.current = false;
 
+    const generation = playbackTransitionRef.current.requestPlay(song.id);
+    const controller = ensurePlayerController();
+    armPlayCount(song.id, 0);
+
     try {
-      const controller = ensurePlayerController();
       if (controller) controller.seekTo(0);
       else if (audio) audio.currentTime = 0;
     } catch {
@@ -3774,13 +3784,19 @@ function MainModeApp() {
     setStatusText(`looping ${prettyTitle(song.title, 5)}`);
 
     if (audio) {
-      void audio.play()
+      void (controller ? controller.play() : audio.play())
         .then(() => {
+          if (!playbackTransitionRef.current.isCurrent(generation, song.id)) {
+            if (audioRef.current === audio && playbackTransitionRef.current.snapshot().phase === "paused") audio.pause();
+            return;
+          }
           pendingPlayRef.current = false;
           playingRef.current = true;
           setIsPlaying(true);
+          playbackTransitionRef.current.playing();
         })
         .catch(() => {
+          if (!playbackTransitionRef.current.isCurrent(generation, song.id)) return;
           void selectSong(song.id, true, currentPlaybackPlaylist ? { playlistId: currentPlaybackPlaylist.id } : undefined);
         });
     } else {

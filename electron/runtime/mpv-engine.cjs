@@ -126,6 +126,7 @@ function createMpvPlaybackEngine({
   let currentAudioDevice = "";
   let currentDuration = 0;
   let desiredPaused = true;
+  let currentLoopFile = false;
 
   const pendingRequests = new Map();
 
@@ -554,7 +555,8 @@ function createMpvPlaybackEngine({
     volume = currentVolumeFraction,
     muted = currentMuted,
     speed = 1.0,
-    preservesPitch = true
+    preservesPitch = true,
+    loopFile = currentLoopFile
   } = {}) {
     const check = validateAudioPath(filePath);
     if (!check.ok) return { ok: false, ...check };
@@ -573,6 +575,7 @@ function createMpvPlaybackEngine({
     currentDuration = 0;
     lastTimePosEmitAt = 0;
     desiredPaused = Boolean(paused);
+    currentLoopFile = Boolean(loopFile);
 
     const generation = ++generationCounter;
     nextTrack = null;
@@ -581,6 +584,7 @@ function createMpvPlaybackEngine({
     await ensureStarted();
     await Promise.all([
       sendCommand(["set_property", "pause", Boolean(paused)]),
+      sendCommand(["set_property", "loop-file", currentLoopFile ? "inf" : "no"]),
       sendCommand(["set_property", "speed", safeSpeed]),
       sendCommand(["set_property", "audio-pitch-correction", safePitch ? "yes" : "no"]),
       sendCommand(["set_property", "volume", clampVolumePercent(safeVolume)]),
@@ -604,6 +608,7 @@ function createMpvPlaybackEngine({
   }
 
   async function preloadNext({ trackId, filePath } = {}) {
+    if (currentLoopFile) return { ok: false, error: "repeat-one active" };
     const check = validateAudioPath(filePath);
     if (!check.ok) return { ok: false, ...check };
     if (!activeTrack || activeTrack.ended || !started) return { ok: false, error: "no active track to gapless-queue after" };
@@ -628,6 +633,18 @@ function createMpvPlaybackEngine({
     if (!started) return { ok: true };
     await trimTrailingPlaylist();
     return { ok: true };
+  }
+
+  async function setLoopFile(enabled) {
+    currentLoopFile = Boolean(enabled);
+    if (currentLoopFile) {
+      nextTrack = null;
+      if (started) await trimTrailingPlaylist();
+    }
+    if (started) {
+      await sendCommand(["set_property", "loop-file", currentLoopFile ? "inf" : "no"]);
+    }
+    return { ok: true, loopFile: currentLoopFile };
   }
 
   async function play() {
@@ -735,6 +752,7 @@ function createMpvPlaybackEngine({
     load,
     preloadNext,
     clearNext,
+    setLoopFile,
     play,
     pause,
     seek,

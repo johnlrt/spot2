@@ -347,8 +347,10 @@ declare global {
         muted?: boolean;
         speed?: number;
         preservesPitch?: boolean;
+        loopFile?: boolean;
       }
     | { action: "preloadNext"; trackId: string; filePath: string }
+    | { action: "setLoopFile"; loopFile: boolean }
     | { action: "clearNext" | "play" | "pause" | "stop" }
     | { action: "seek"; position: number }
     | { action: "setVolume"; volume: number }

@@ -579,6 +579,47 @@ test("mpv engine JSON IPC supports Unicode paths, speed=1.0 invariant, 3-track g
   assert.equal(recovered.ok, true);
   assert.equal(await engine.sendCommandForTest(["get_property", "speed"]), 1);
 
+  // 5b) Repeat One uses mpv loop-file="inf": loops >= 3 cycles without ended/preload, manual Next keeps loop, disabling lets EOF finish
+  events.length = 0;
+  await engine.load({ trackId: "loop1", filePath: f3, speed: 1.0, paused: false, loopFile: true });
+  assert.equal(await engine.sendCommandForTest(["get_property", "loop-file"]), "inf");
+  const blockedPreload = await engine.preloadNext({ trackId: "loop-next-blocked", filePath: f1 });
+  assert.equal(blockedPreload.ok, false);
+
+  let loopWraps = 0;
+  let prevPos = 0;
+  let lastSeenIdx = 0;
+  const loopDeadline = Date.now() + 6500;
+  while (loopWraps < 3 && Date.now() < loopDeadline) {
+    while (lastSeenIdx < events.length) {
+      const ev = events[lastSeenIdx++];
+      if (ev.type === "time-pos" && ev.trackId === "loop1") {
+        if (prevPos > 0.3 && ev.value < prevPos - 0.15) loopWraps += 1;
+        prevPos = ev.value;
+      }
+    }
+    if (loopWraps < 3) await new Promise((r) => setTimeout(r, 30));
+  }
+  assert.ok(loopWraps >= 3, `expected >= 3 Repeat One cycles in mpv, saw ${loopWraps}`);
+  assert.equal(engine.getActiveTrackId(), "loop1");
+  assert.equal(await engine.sendCommandForTest(["get_property", "pause"]), false);
+  assert.deepEqual(events.filter((e) => e.type === "ended"), []);
+
+  // Manual Next under Repeat One switches track and keeps loop-file="inf"
+  await engine.load({ trackId: "loop2", filePath: f4, speed: 1.0, paused: false });
+  assert.equal(engine.getActiveTrackId(), "loop2");
+  assert.equal(await engine.sendCommandForTest(["get_property", "loop-file"]), "inf");
+
+  // Disabling Repeat One mid-song allows natural EOF
+  events.length = 0;
+  await engine.setLoopFile(false);
+  assert.equal(await engine.sendCommandForTest(["get_property", "loop-file"]), false);
+  const eofDeadline = Date.now() + 3000;
+  while (!events.some((e) => e.type === "ended" && e.trackId === "loop2") && Date.now() < eofDeadline) {
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  assert.ok(events.some((e) => e.type === "ended" && e.trackId === "loop2"), "track ends normally after disabling Repeat One");
+
   // 6) Forced process crash emits crashed event and recovers on next load, then shutdown cleans up
   events.length = 0;
   await engine.sendCommandForTest(["quit"]).catch(() => undefined);

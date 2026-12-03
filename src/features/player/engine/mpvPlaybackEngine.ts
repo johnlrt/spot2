@@ -61,6 +61,7 @@ export class MpvPlaybackEngine {
   private mutedValue = false;
   private playbackRateValue = 1;
   private preservesPitchValue = true;
+  private loopFileValue = false;
   private pausedValue = true;
   private endedValue = false;
   private readyStateValue = 0;
@@ -317,7 +318,8 @@ export class MpvPlaybackEngine {
         volume: this.volumeValue,
         muted: this.mutedValue,
         speed: this.playbackRateValue,
-        preservesPitch: this.preservesPitchValue
+        preservesPitch: this.preservesPitchValue,
+        loopFile: this.loopFileValue
       });
 
       if (seq !== this.loadSequence || this.destroyed || this.degraded) return;
@@ -349,6 +351,7 @@ export class MpvPlaybackEngine {
   }
 
   async preloadNext(descriptor: MpvTrackDescriptor): Promise<boolean> {
+    if (this.loopFileValue) return false;
     if (this.destroyed || this.degraded || !descriptor?.filePath || !this.activeTrack) return false;
     if (
       this.preloadedTrack &&
@@ -374,6 +377,16 @@ export class MpvPlaybackEngine {
     this.preloadedTrack = null;
     if (this.destroyed || this.degraded) return;
     void this.bridge?.mpvCommand?.({ action: "clearNext" }).catch(() => undefined);
+  }
+
+  setLoopFile(enabled: boolean): void {
+    const next = Boolean(enabled);
+    if (next === this.loopFileValue) return;
+    this.loopFileValue = next;
+    if (next) this.preloadedTrack = null;
+    if (!this.destroyed && !this.degraded) {
+      void this.bridge?.mpvCommand?.({ action: "setLoopFile", loopFile: next }).catch(() => undefined);
+    }
   }
 
   applyEffects(input: AudioEffectProfileInput): void {
@@ -403,7 +416,7 @@ export class MpvPlaybackEngine {
     if (!ok || this.pausedValue) return;
     if (this.endedValue && this.activeTrack) {
       this.endedValue = false;
-      await this.openTrack(this.activeTrack, 0);
+      await this.openTrack(this.activeTrack, this.currentTimeValue);
       this.emitEvent("play");
       return;
     }
@@ -427,7 +440,11 @@ export class MpvPlaybackEngine {
     const maxDuration = this.durationValue > 0 ? this.durationValue : Number.POSITIVE_INFINITY;
     const target = clamp(Number(seconds) || 0, 0, maxDuration);
     this.currentTimeValue = target;
-    this.endedValue = false;
+    if (this.endedValue) {
+      this.emitEvent("timeupdate");
+      this.emitEvent("seeked");
+      return;
+    }
     this.emitEvent("seeking");
     this.emitEvent("timeupdate");
     if (!this.activeTrack || this.degraded || this.destroyed) {
