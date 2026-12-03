@@ -184,108 +184,95 @@ test("focus repair does not resurrect audio after a newer pause or track switch"
   assert.doesNotMatch(repair, /applyPlaybackRateSettings|setAudioElementVolume|syncAudioEffectGraph|currentTime\s*=/);
 });
 
-test("DualDeckPcmMixer performs 0-sample gapless handoff, equal-power crossfade, anti-click envelope, and resampling", () => {
-  const source = read("src/features/player/engine/pcmRingBuffer.ts");
+test("MpvPlaybackEngine correlates generations, preserves speed=1.0, handles 3-track/skip flows, and falls back once cleanly", async () => {
+  const source = read("src/features/player/engine/mpvPlaybackEngine.ts");
+  const fxSource = read("src/features/player/audio/audioEffectRuntime.ts");
   const js = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
+  const fxJs = ts.transpileModule(fxSource, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
+  const fxMod = { exports: {} };
+  new Function("module", "exports", "require", fxJs)(
+    fxMod,
+    fxMod.exports,
+    () => ({ clampFinite: (v, min, max) => Math.max(min, Math.min(max, v)) })
+  );
+
   const mod = { exports: {} };
-  new Function("module", "exports", js)(mod, mod.exports);
-  const { PcmRingBuffer, DualDeckPcmMixer, ANTI_CLICK_FADE_FRAMES } = mod.exports;
+  new Function("module", "exports", "require", js)(
+    mod,
+    mod.exports,
+    (id) => id.includes("audioEffectRuntime") ? fxMod.exports : { clampFinite: (v, min, max) => Math.max(min, Math.min(max, v)) }
+  );
+  const { MpvPlaybackEngine } = mod.exports;
 
-  // Ring buffer wraparound verification
-  const ring = new PcmRingBuffer(256);
-  const chunk = new Float32Array(200 * 2);
-  for (let i = 0; i < 200; i++) {
-    chunk[i * 2] = i + 1;
-    chunk[i * 2 + 1] = -(i + 1);
-  }
-  assert.equal(ring.pushInterleaved(chunk), 200);
-  assert.equal(ring.consumeFrames(150), 150);
-  assert.equal(ring.pushInterleaved(chunk), 200); // wraps across end -> 0
-  assert.equal(ring.availableFrames, 250);
-  assert.equal(ring.readSample(0, 0), 151);
-  assert.equal(ring.readSample(50, 0), 1);
+  const commands = [];
+  let emitEvent = () => undefined;
+  let gen = 0;
+  const bridge = {
+    mpvStatus: async () => ({ ok: true, engine: "mpv", available: true, running: true }),
+    mpvCommand: async (payload) => {
+      commands.push(payload);
+      if (payload.action === "load") return { ok: true, trackId: payload.trackId, generation: ++gen, speed: payload.speed };
+      return { ok: true };
+    },
+    onMpvEvent: (cb) => {
+      emitEvent = cb;
+      return () => { emitEvent = () => undefined; };
+    }
+  };
 
-  // 0-sample gapless transition test
-  const mixer = new DualDeckPcmMixer(48000, 4096);
-  mixer.setVolume(1);
-  mixer.setPlaybackRate(1);
-  mixer.resetDeck("A", 1, 0, 100);
-  mixer.resetDeck("B", 2, 0, 100);
+  let endedCount = 0;
+  let fallbackReasons = [];
+  let gaplessAdvances = [];
+  const engine = new MpvPlaybackEngine({
+    onEnded: () => { endedCount += 1; },
+    onGaplessAdvance: (d) => gaplessAdvances.push(d),
+    onFallbackToHtmlAudio: (r) => fallbackReasons.push(r)
+  }, bridge);
+  const audio = engine.asMediaElement();
 
-  const deckASamples = new Float32Array(256 * 2);
-  deckASamples.fill(0.5);
-  const deckBSamples = new Float32Array(256 * 2);
-  deckBSamples.fill(-0.8);
+  // Normal effects never compound speed
+  engine.applyEffects({ mode: "nightcore", baseRate: 1, effectAmount: 50, reverbAmount: 0 });
+  engine.applyEffects({ mode: "normal", baseRate: 1, effectAmount: 50, reverbAmount: 0 });
+  assert.equal(audio.playbackRate, 1);
 
-  mixer.pushDeckSamples("A", 1, deckASamples);
-  mixer.markDeckEof("A", 1);
-  mixer.pushDeckSamples("B", 2, deckBSamples);
-  mixer.armGapless(2);
-  mixer.setPlaying(true);
+  engine.registerTrackUrl("http://127.0.0.1:9/media/1", { songId: "s1", filePath: "C:\\Music\\track 1.flac", duration: 120 });
+  engine.registerTrackUrl("http://127.0.0.1:9/media/2", { songId: "s2", filePath: "C:\\Music\\track 2.flac", duration: 130 });
+  engine.registerTrackUrl("http://127.0.0.1:9/media/3", { songId: "s3", filePath: "C:\\Music\\track 3.flac", duration: 140 });
 
-  const outL = new Float32Array(300);
-  const outR = new Float32Array(300);
-  const events = mixer.render(outL, outR);
-  assert.equal(events.length, 1);
-  assert.deepEqual(events[0], { type: "gapless-advance", fromGeneration: 1, toGeneration: 2 });
-  assert.equal(mixer.deckA.generation, 2);
-  // Anti-click ramp settles by frame ANTI_CLICK_FADE_FRAMES; frame 255 is last of A, frame 256 is first of B with ZERO gap!
-  assert.ok(outL[255] > 0.45, `last Deck A sample positive (${outL[255]})`);
-  assert.ok(outL[256] < -0.75, `first Deck B sample immediately follows with 0 silent samples (${outL[256]})`);
+  audio.src = "http://127.0.0.1:9/media/1";
+  await audio.play();
+  const load1 = commands.find((c) => c.action === "load" && c.trackId === "s1");
+  assert.equal(load1.speed, 1);
+  assert.equal(load1.paused, false);
 
-  // Equal-power crossfade test (0.1s = 4800 frames at 48kHz)
-  const cfMixer = new DualDeckPcmMixer(48000, 16384);
-  cfMixer.setVolume(1);
-  cfMixer.resetDeck("A", 10, 0, 8000);
-  cfMixer.resetDeck("B", 11, 0, 8000);
-  const cfA = new Float32Array(8000 * 2).fill(1.0);
-  const cfB = new Float32Array(8000 * 2).fill(1.0);
-  cfMixer.pushDeckSamples("A", 10, cfA);
-  cfMixer.pushDeckSamples("B", 11, cfB);
-  cfMixer.setPlaying(true);
-  // Burn through anti-click ramp cleanly
-  cfMixer.render(new Float32Array(ANTI_CLICK_FADE_FRAMES + 16), new Float32Array(ANTI_CLICK_FADE_FRAMES + 16));
-  assert.equal(cfMixer.startCrossfade(0.1, 11), true);
-  const cfL = new Float32Array(4800);
-  const cfR = new Float32Array(4800);
-  const cfEvents = cfMixer.render(cfL, cfR);
-  assert.equal(cfEvents.some((e) => e.type === "crossfade-complete" && e.toGeneration === 11), true);
-  // Midpoint cos(pi/4)+sin(pi/4) = sqrt(2) ~= 1.414 on correlated signals
-  assert.ok(cfL[2400] > 1.3 && cfL[2400] < 1.45, `equal-power blend gain at midpoint (${cfL[2400]})`);
-  assert.equal(cfMixer.deckA.generation, 11);
+  // Rapid skip to s2 -> stale event from s1 (gen=1) must be ignored
+  audio.src = "http://127.0.0.1:9/media/2";
+  await new Promise((r) => setTimeout(r, 10));
+  emitEvent({ type: "ended", trackId: "s1", generation: 1 });
+  emitEvent({ type: "time-pos", trackId: "s1", generation: 1, value: 99 });
+  assert.equal(endedCount, 0);
+  assert.equal(audio.currentTime, 0);
 
-  // Daycore / Nightcore fractional resampling test
-  const speedMixer = new DualDeckPcmMixer(48000, 4096);
-  speedMixer.setVolume(1);
-  speedMixer.resetDeck("A", 20, 0, 2000);
-  const ramp = new Float32Array(1000 * 2);
-  for (let i = 0; i < 1000; i++) {
-    ramp[i * 2] = i / 1000;
-    ramp[i * 2 + 1] = i / 1000;
-  }
-  speedMixer.pushDeckSamples("A", 20, ramp);
-  speedMixer.setPlaybackRate(0.85);
-  speedMixer.setPlaying(true);
-  speedMixer.render(new Float32Array(200), new Float32Array(200));
-  const consumedDaycore = speedMixer.deckA.ring.consumedFrames;
-  assert.ok(consumedDaycore >= 165 && consumedDaycore <= 175, `0.85x speed consumed ~170 frames (${consumedDaycore})`);
+  // Gapless advance s2 -> s3, then single EOF on s3
+  await engine.preloadNext({ songId: "s3", filePath: "C:\\Music\\track 3.flac", duration: 140 });
+  emitEvent({ type: "gapless-advance", fromTrackId: "s2", toTrackId: "s3", trackId: "s3", generation: gen + 1 });
+  assert.equal(gaplessAdvances.length, 1);
+  assert.equal(engine.getActiveSongId(), "s3");
+  emitEvent({ type: "ended", trackId: "s3", generation: gen + 1 });
+  assert.equal(endedCount, 1);
 
-  // Anti-click pause envelope decays smoothly instead of hard step to 0
-  speedMixer.setPlaying(false);
-  const tailL = new Float32Array(ANTI_CLICK_FADE_FRAMES);
-  const tailR = new Float32Array(ANTI_CLICK_FADE_FRAMES);
-  speedMixer.render(tailL, tailR);
-  assert.ok(tailL[0] > 0.05 && tailL[ANTI_CLICK_FADE_FRAMES - 1] === 0);
+  // Crash triggers fallback exactly once and stops mpv
+  emitEvent({ type: "crashed", reason: "pipe broken" });
+  emitEvent({ type: "crashed", reason: "second crash" });
+  assert.deepEqual(fallbackReasons, ["pipe broken"]);
+  assert.equal(engine.isDegraded(), true);
+  assert.ok(commands.some((c) => c.action === "stop"));
+  engine.destroy();
 });
 
-test("public pcm-worklet-processor.js is valid CSP-clean worklet script", () => {
-  const worklet = read("public/pcm-worklet-processor.js");
-  assert.doesNotMatch(worklet, /^\s*(import|export)\b/m);
-  assert.match(worklet, /registerProcessor\("localtify-pcm-engine",\s*LocaltifyPcmProcessor\)/);
-  const registered = [];
-  new Function("AudioWorkletProcessor", "registerProcessor", worklet)(
-    class AudioWorkletProcessor { constructor() { this.port = { postMessage() {} }; } },
-    (name, cls) => registered.push([name, typeof cls])
-  );
-  assert.deepEqual(registered, [["localtify-pcm-engine", "function"]]);
+test("PlaybackSettings disables incompatible DSP/crossfade controls when mpv backend is active", () => {
+  const playbackSettings = read("src/features/settings/categories/PlaybackSettings.tsx");
+  assert.match(playbackSettings, /window\.localitfy\.mpvStatus/);
+  assert.match(playbackSettings, /disabled=\{mpvActive\}/);
+  assert.match(playbackSettings, /disabled=\{mpvActive \|\| !settings\.crossfadeEnabled\}/);
 });

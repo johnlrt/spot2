@@ -15,10 +15,14 @@ export default function PlaybackSettings({ settings, updateSetting, sleepDeadlin
 }) {
   const phone = isAndroidApp();
   const [supportsAnalysis, setSupportsAnalysis] = useState(false);
+  const [mpvActive, setMpvActive] = useState(false);
   const [remaining, setRemaining] = useState(0);
   useEffect(() => {
     let active = true;
-    if (!phone) void window.localitfy.getAnalysisStatus().then(status => { if (active) setSupportsAnalysis(status.supported && status.enabled); }).catch(() => undefined);
+    if (!phone) {
+      void window.localitfy.getAnalysisStatus().then(status => { if (active) setSupportsAnalysis(status.supported && status.enabled); }).catch(() => undefined);
+      void window.localitfy.mpvStatus?.().then(status => { if (active) setMpvActive(Boolean(status?.ok && status.available)); }).catch(() => undefined);
+    }
     return () => { active = false; };
   }, [phone, settings.experimentalMusicAnalysis]);
   useEffect(() => {
@@ -34,10 +38,13 @@ export default function PlaybackSettings({ settings, updateSetting, sleepDeadlin
       <div className="settingsPlaybackColumn">
       <SettingSection id="settings-playback-transitions" title="Transitions"
         className="settingsFocusPanelV491">
-        <ToggleRow label="Crossfade" help="Blend between tracks."
-          checked={settings.crossfadeEnabled} onChange={value => void updateSetting("crossfadeEnabled", value)} />
+        <ToggleRow label="Crossfade"
+          help={mpvActive ? "Unavailable while mpv playback engine is active (gapless playback is used)." : "Blend between tracks."}
+          checked={mpvActive ? false : settings.crossfadeEnabled}
+          disabled={mpvActive}
+          onChange={value => void updateSetting("crossfadeEnabled", value)} />
         <RangeRow label="Crossfade duration" value={settings.crossfadeSeconds} min={0} max={10} step={0.5}
-          suffix="s" disabled={!settings.crossfadeEnabled} onChange={value => void updateSetting("crossfadeSeconds", value)} />
+          suffix="s" disabled={mpvActive || !settings.crossfadeEnabled} onChange={value => void updateSetting("crossfadeSeconds", value)} />
         <ToggleRow label="Gapless playback" help="Play consecutive tracks without added silence."
           checked={settings.gaplessPlayback} onChange={value => void updateSetting("gaplessPlayback", value)} />
       </SettingSection>
@@ -82,8 +89,13 @@ export default function PlaybackSettings({ settings, updateSetting, sleepDeadlin
         <RangeRow label="Effect strength" value={settings.audioEffectAmount} min={0} max={100} step={5}
           suffix="%" disabled={settings.audioEffectMode === "normal"}
           onChange={value => void updateSetting("audioEffectAmount", value)} />
-        {settings.audioEffectMode === "daycore" ? <RangeRow label="Reverb" value={settings.audioReverbAmount}
-          min={0} max={70} step={5} suffix="%" onChange={value => void updateSetting("audioReverbAmount", value)} /> : null}
+        {settings.audioEffectMode === "daycore" ? (
+          <>
+            <RangeRow label="Reverb" value={mpvActive ? 0 : settings.audioReverbAmount}
+              min={0} max={70} step={5} suffix="%" disabled={mpvActive} onChange={value => void updateSetting("audioReverbAmount", value)} />
+            {mpvActive ? <small className="settingsHintText">Reverb DSP is disabled when mpv playback backend is active; slowed speed stays active.</small> : null}
+          </>
+        ) : null}
       </SettingSection>
       </div>
     </div>

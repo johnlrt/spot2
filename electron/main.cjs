@@ -32,7 +32,7 @@ const shutdown = createAppShutdownRuntime({
   settingsFlush,
   confirm: win => confirmSettingsFlush(win),
   cleanup: async () => {
-    try { playbackEngine.stopAll(); } catch {}
+    try { await mpvEngine.shutdown(); } catch {}
     try { audioEngine.stop(); } catch {}
     discoverCacheLifecycle?.close();
     await remoteArtworkCache?.close();
@@ -48,7 +48,7 @@ const shutdown = createAppShutdownRuntime({
 });
 const { createMediaServerRuntime } = require("./runtime/media-server.cjs");
 const { createAudioDecodeEngine } = require("./runtime/audio-engine.cjs");
-const { createPlaybackEngine } = require("./runtime/playback-engine.cjs");
+const { createMpvPlaybackEngine, resolveDefaultMpvPath } = require("./runtime/mpv-engine.cjs");
 const { AUDIO_PICKER_EXTENSIONS } = require("./audio-formats.cjs");
 const { createThumbnailRuntime } = require("./runtime/thumbnail-runtime.cjs");
 const { createGenreMetadataBackfill } = require("./runtime/genre-backfill.cjs");
@@ -207,25 +207,33 @@ const audioEngine = createAudioDecodeEngine({
   fileExists,
   getFileInfoCached
 });
-const playbackEngine = createPlaybackEngine({
-  getFfmpegPath,
+const mpvEngine = createMpvPlaybackEngine({
+  resolveBinaryPath: () => resolveDefaultMpvPath({
+    appRoot: path.resolve(__dirname, ".."),
+    resourcesPath: process.resourcesPath || "",
+    fileExists: (p) => fs.existsSync(p)
+  }),
   fileExists,
-  getFileInfoCached,
-  isAudioFile: filePath => isAudioFile(filePath)
+  isAudioFile: filePath => isAudioFile(filePath),
+  onEvent: (event) => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      try {
+        mainWindow.webContents.send("playback:mpv-event", event);
+      } catch {}
+    }
+  }
 });
 const mediaServerRuntime = createMediaServerRuntime({
   protocol,
   net,
   getFileInfoCached,
   fileExists,
-  audioEngine,
-  playbackEngine
+  audioEngine
 });
 const startLocaltifyMediaServer = mediaServerRuntime.start;
 const stopLocaltifyMediaServer = mediaServerRuntime.stop;
 const registerLocaltifyMediaProtocol = mediaServerRuntime.registerProtocol;
 const safeMediaUrl = mediaServerRuntime.safeMediaUrl;
-const safePcmUrl = mediaServerRuntime.safePcmUrl;
 const getMediaFileVersion = mediaServerRuntime.getMediaFileVersion;
 const MEDIA_TOKEN_TTL_MS = mediaServerRuntime.tokenTtlMs;
 
@@ -1359,33 +1367,49 @@ app.whenReady().then(async () => {
     }
   });
 
-  ipcRouter.handle("playback:engine-status", async () => {
-    return playbackEngine.getStatus();
+  ipcRouter.handle("playback:mpv-status", async () => {
+    return mpvEngine.getStatus();
   });
 
-  ipcRouter.handle("playback:engine-open", async (_event, payload = {}) => {
+  ipcRouter.handle("playback:mpv-command", async (_event, payload = {}) => {
     try {
-      const filePath = String(payload?.filePath || "").trim();
-      const opened = await playbackEngine.openTrack(filePath);
-      if (!opened.ok) return opened;
-      const serverReady = await startLocaltifyMediaServer();
-      if (!serverReady || !mediaServerRuntime.getPort()) {
-        return { ok: false, engine: "localtify-pcm", filePath, fileExists: true, error: "local media server unavailable" };
+      const action = String(payload?.action || "");
+      switch (action) {
+        case "load":
+          return await mpvEngine.load({
+            trackId: payload?.trackId,
+            filePath: payload?.filePath,
+            startSeconds: payload?.startSeconds,
+            paused: payload?.paused,
+            volume: payload?.volume,
+            muted: payload?.muted,
+            speed: payload?.speed,
+            preservesPitch: payload?.preservesPitch
+          });
+        case "preloadNext":
+          return await mpvEngine.preloadNext({ trackId: payload?.trackId, filePath: payload?.filePath });
+        case "clearNext":
+          return await mpvEngine.clearNext();
+        case "play":
+          return await mpvEngine.play();
+        case "pause":
+          return await mpvEngine.pause();
+        case "seek":
+          return await mpvEngine.seek(payload?.position);
+        case "setVolume":
+          return await mpvEngine.setVolume(payload?.volume);
+        case "setMuted":
+          return await mpvEngine.setMuted(payload?.muted);
+        case "setSpeed":
+          return await mpvEngine.setSpeed(payload?.speed, payload?.preservesPitch);
+        case "stop":
+          return await mpvEngine.stop();
+        default:
+          return { ok: false, error: `unsupported mpv action: ${action}` };
       }
-      const startSeconds = Math.max(0, Number(payload?.startSeconds) || 0);
-      const pcmUrl = safePcmUrl(filePath, startSeconds);
-      if (!pcmUrl) {
-        return { ok: false, engine: "localtify-pcm", filePath, fileExists: true, error: "could not mint pcm stream url" };
-      }
-      return { ...opened, pcmUrl, cacheTtlMs: MEDIA_TOKEN_TTL_MS };
     } catch (error) {
-      return { ok: false, engine: "localtify-pcm", error: error?.message || "could not open track in pcm engine" };
+      return { ok: false, error: error?.message || "mpv command failed" };
     }
-  });
-
-  ipcRouter.handle("playback:engine-stop", async () => {
-    playbackEngine.stopAll();
-    return { ok: true };
   });
 
   registerCoverIpc(ipcRouter, {

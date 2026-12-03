@@ -65,3 +65,35 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+
+--------------------------------------------------------------------------------
+
+mpv (External Desktop Playback Backend Executable)
+Upstream project: https://github.com/mpv-player/mpv
+Windows x64 binary distribution: https://github.com/shinchiro/mpv-winbuild-cmake/releases/tag/20261111
+Asset: mpv-x86_64-20261111-git-bcde6b93cc.7z
+SHA-256: f259b5fd4b5c395617c948a4fadcdf55bba1c5282fb7c13e88626b3f71072baf
+Reported version: mpv v0.42.0-38-gbcde6b93c
+
+Localtify bundles and executes mpv.exe strictly as an unmodified, external
+standalone child process located outside app.asar (resources/mpv/mpv.exe) and
+communicates with it exclusively over JSON IPC. Localtify's own TypeScript and
+Electron application source code remains under the MIT License in LICENSE.
+
+Notice for bundled mpv binary distribution:
+- Upstream mpv core source code is licensed under GPL-2.0-or-later (with LGPL-2.1+
+  components).
+- Prebuilt shinchiro/mpv-winbuild-cmake binaries statically link FFmpeg and
+  external codecs/libraries enabled in that build (including GPL-2.0-or-later and
+  GPL-3.0-or-later components such as FFmpeg GPL filters/encoders, x264, x265,
+  rubberband, libarchive, etc.). Therefore, redistribution of the bundled
+  mpv.exe binary is subject to the terms of the GNU General Public License
+  (GPL-2.0-or-later / GPL-3.0-or-later).
+- Complete corresponding upstream source code and build recipes are available at:
+  - mpv: https://github.com/mpv-player/mpv
+  - Windows build recipes (tag 20261111): https://github.com/shinchiro/mpv-winbuild-cmake/tree/20261111
+  - FFmpeg: https://ffmpeg.org/download.html
+- Full GNU General Public License texts:
+  - https://www.gnu.org/licenses/old-licenses/gpl-2.0.html
+  - https://www.gnu.org/licenses/gpl-3.0.html

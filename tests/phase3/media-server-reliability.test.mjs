@@ -13,8 +13,8 @@ const { createMediaServerRuntime, MEDIA_TOKEN_MAX_ENTRIES, MEDIA_TOKEN_TTL_MS, p
 const { AUDIO_EXTENSIONS, isAudioFilePath } = require(path.join(root, "electron", "audio-formats.cjs"));
 const { buildWavHeader, createAudioDecodeEngine, parseProbeOutput } =
   require(path.join(root, "electron", "runtime", "audio-engine.cjs"));
-const { createPlaybackEngine, PCM_SAMPLE_RATE, PCM_CHANNELS } =
-  require(path.join(root, "electron", "runtime", "playback-engine.cjs"));
+const { createMpvPlaybackEngine, resolveDefaultMpvPath } =
+  require(path.join(root, "electron", "runtime", "mpv-engine.cjs"));
 const { execFileSync } = require("node:child_process");
 
 function makeRuntime(options = {}) {
@@ -414,49 +414,60 @@ test("audio decode engine probes ALAC vs AAC and streams byte-range WAV via medi
   assert.ok(fs.readdirSync(cacheDir).some((name) => name.endsWith(".wav")));
 });
 
-test("playback engine reports unavailable without FFmpeg and rejects invalid inputs", async (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "localtify-pcm-engine-fallback-"));
+test("mpv engine resolves paths safely and reports clear diagnostics when binary is missing", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "localtify-mpv-resolve-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const wav = path.join(dir, "sample.wav");
-  const txt = path.join(dir, "notes.txt");
-  fs.writeFileSync(wav, "RIFF0000WAVE");
-  fs.writeFileSync(txt, "plain text");
+  const customMpv = path.join(dir, "custom-mpv.exe");
+  const sampleWav = path.join(dir, "sample.wav");
+  fs.writeFileSync(customMpv, "stub");
+  fs.writeFileSync(sampleWav, "RIFF0000WAVE");
 
-  const engine = createPlaybackEngine({
-    getFfmpegPath: () => null,
+  const envFound = resolveDefaultMpvPath({
+    env: { LOCALTIFY_MPV_PATH: customMpv, PATH: "" },
+    resourcesPath: "",
+    appRoot: dir,
+    fileExists: fs.existsSync
+  });
+  assert.equal(envFound.source, "env");
+  assert.equal(envFound.path, customMpv);
+
+  const envMissing = resolveDefaultMpvPath({
+    env: { LOCALTIFY_MPV_PATH: path.join(dir, "missing.exe"), PATH: "" },
+    resourcesPath: "",
+    appRoot: dir,
+    fileExists: fs.existsSync
+  });
+  assert.equal(envMissing.source, "env-missing");
+  assert.equal(envMissing.path, "");
+
+  const engine = createMpvPlaybackEngine({
+    resolveBinaryPath: () => ({ path: "", source: "missing" }),
     fileExists: fs.existsSync,
-    getFileInfoCached: (p) => {
-      try {
-        const s = fs.statSync(p);
-        return { exists: true, isFile: s.isFile(), size: s.size, mtimeMs: s.mtimeMs };
-      } catch {
-        return { exists: false, isFile: false, size: 0, mtimeMs: 0 };
-      }
-    },
     isAudioFile: isAudioFilePath
   });
 
   const status = engine.getStatus();
   assert.equal(status.ok, true);
-  assert.equal(status.engine, "localtify-pcm");
+  assert.equal(status.engine, "mpv");
   assert.equal(status.available, false);
-  assert.equal(status.sampleRate, PCM_SAMPLE_RATE);
-  assert.equal(status.channels, PCM_CHANNELS);
+  assert.match(status.reason, /unavailable/i);
 
-  const rel = await engine.openTrack("relative.wav");
+  const rel = await engine.load({ trackId: "t1", filePath: "relative.wav" });
   assert.equal(rel.ok, false);
-  const missing = await engine.openTrack(path.join(dir, "missing.mp3"));
-  assert.equal(missing.ok, false);
-  assert.equal(missing.fileExists, false);
-  const badType = await engine.openTrack(txt);
-  assert.equal(badType.ok, false);
-  const noFfmpeg = await engine.openTrack(wav);
-  assert.equal(noFfmpeg.ok, false);
-  assert.equal(noFfmpeg.available, false);
-  engine.stopAll();
+  const missingFile = await engine.load({ trackId: "t2", filePath: path.join(dir, "nope.mp3") });
+  assert.equal(missingFile.ok, false);
+  assert.equal(missingFile.fileExists, false);
+  await assert.rejects(() => engine.load({ trackId: "t3", filePath: sampleWav }), /unavailable/i);
+  await engine.shutdown();
 });
 
-test("playback engine streams Float32 stereo PCM across formats with seek, auth, and abort cleanup", async (t) => {
+test("mpv engine JSON IPC supports Unicode paths, speed=1.0 invariant, 3-track gapless, rapid skip, errors, crash recovery, and clean shutdown", async (t) => {
+  const resolved = resolveDefaultMpvPath({ appRoot: root, resourcesPath: "", fileExists: fs.existsSync });
+  if (!resolved.path || !fs.existsSync(resolved.path)) {
+    t.skip("Pinned mpv binary not staged at build/mpv; run npm run mpv:fetch first");
+    return;
+  }
+
   let ffmpegPath = null;
   try {
     ffmpegPath = require("ffmpeg-static");
@@ -464,114 +475,115 @@ test("playback engine streams Float32 stereo PCM across formats with seek, auth,
     ffmpegPath = null;
   }
   if (!ffmpegPath || !fs.existsSync(ffmpegPath)) {
-    try {
-      execFileSync("ffmpeg", ["-version"], { stdio: "ignore" });
-      ffmpegPath = "ffmpeg";
-    } catch {
-      t.skip("No FFmpeg binary available for live PCM playback engine test");
-      return;
-    }
+    t.skip("No FFmpeg binary available for generating mpv audio test fixtures");
+    return;
   }
 
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "localtify-pcm-engine-live-"));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "localtify-mpv-live-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
-  const fixtures = [
-    ["flac", path.join(dir, "tone.flac"), ["-c:a", "flac"]],
-    ["mp3", path.join(dir, "tone.mp3"), ["-c:a", "libmp3lame", "-b:a", "192k"]],
-    ["wav", path.join(dir, "tone.wav"), ["-c:a", "pcm_s16le"]],
-    ["aiff", path.join(dir, "tone.aiff"), ["-c:a", "pcm_s16be"]],
-    ["alac", path.join(dir, "tone-alac.m4a"), ["-c:a", "alac"]],
-    ["wv", path.join(dir, "tone.wv"), ["-c:a", "wavpack"]]
-  ];
+  const f1 = path.join(dir, "01 Тест музыка — track 01 (日本語).flac");
+  const f2 = path.join(dir, "02 Second Track With Spaces.mp3");
+  const f3 = path.join(dir, "03 Third Lossless.wav");
+  const f4 = path.join(dir, "04 Tone.aiff");
+  const f5 = path.join(dir, "05 Apple Lossless.m4a");
+  const f6 = path.join(dir, "06 WavPack.wv");
+  const corrupt = path.join(dir, "corrupt.flac");
 
-  for (const [, filePath, codecArgs] of fixtures) {
-    execFileSync(ffmpegPath, [
-      "-hide_banner", "-loglevel", "error", "-y",
-      "-f", "lavfi", "-i", "sine=frequency=440:duration=1.2",
-      "-ar", "44100", "-ac", "2", ...codecArgs, filePath
-    ]);
-  }
+  execFileSync(ffmpegPath, ["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=0.55", "-c:a", "flac", f1]);
+  execFileSync(ffmpegPath, ["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=523:duration=0.55", "-c:a", "libmp3lame", f2]);
+  execFileSync(ffmpegPath, ["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=659:duration=1.4", "-c:a", "pcm_s16le", f3]);
+  execFileSync(ffmpegPath, ["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=784:duration=0.35", "-c:a", "pcm_s16be", f4]);
+  execFileSync(ffmpegPath, ["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=880:duration=0.35", "-c:a", "alac", f5]);
+  execFileSync(ffmpegPath, ["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=987:duration=0.35", "-c:a", "wavpack", f6]);
+  fs.writeFileSync(corrupt, "not a valid flac stream");
 
-  const playbackEngine = createPlaybackEngine({
-    getFfmpegPath: () => ffmpegPath,
-    fileExists: (p) => p === "ffmpeg" || fs.existsSync(p),
-    getFileInfoCached: (filePath) => {
-      try {
-        const s = fs.statSync(filePath);
-        return { exists: true, isFile: s.isFile(), size: s.size, mtimeMs: s.mtimeMs };
-      } catch {
-        return { exists: false, isFile: false, size: 0, mtimeMs: 0 };
-      }
-    },
-    isAudioFile: isAudioFilePath
+  const events = [];
+  const engine = createMpvPlaybackEngine({
+    resolveBinaryPath: () => resolved,
+    fileExists: fs.existsSync,
+    isAudioFile: isAudioFilePath,
+    extraArgs: ["--ao=null"],
+    onEvent: (event) => events.push(event)
   });
+  t.after(async () => { await engine.shutdown(); });
 
-  const { runtime } = makeRuntime({ playbackEngine });
-  t.after(() => runtime.stop());
-  assert.equal(await runtime.start(), true);
-  assert.equal(playbackEngine.getStatus().available, true);
+  assert.equal(engine.getStatus().available, true);
 
-  let fullFlacBytes = 0;
-  for (const [label, filePath] of fixtures) {
-    const opened = await playbackEngine.openTrack(filePath);
-    assert.equal(opened.ok, true, `${label}: openTrack succeeded`);
-    assert.equal(opened.sampleRate, 48000);
-    assert.equal(opened.channels, 2);
-    assert.ok(opened.duration > 0.9, `${label}: probed duration > 0.9s`);
-
-    const pcmUrl = runtime.safePcmUrl(filePath);
-    assert.match(pcmUrl, /\/pcm\//);
-    const res = await fetch(pcmUrl);
-    assert.equal(res.status, 200, `${label}: PCM stream returned 200`);
-    assert.equal(res.headers.get("x-localtify-sample-rate"), "48000");
-    assert.equal(res.headers.get("x-localtify-channels"), "2");
-    assert.equal(res.headers.get("x-localtify-sample-format"), "f32le");
-
-    const buf = Buffer.from(await res.arrayBuffer());
-    assert.equal(buf.length % 8, 0, `${label}: byte length aligned to 8-byte stereo f32le frames`);
-    assert.ok(buf.length > 48000 * 8 * 0.8, `${label}: received substantial PCM audio`);
-
-    const f32 = new Float32Array(buf.buffer, buf.byteOffset, buf.byteLength / 4);
-    let peak = 0;
-    for (let i = 0; i < Math.min(f32.length, 48000); i++) {
-      const a = Math.abs(f32[i]);
-      if (a > peak) peak = a;
-    }
-    assert.ok(peak > 0.05 && peak <= 1.1, `${label}: PCM waveform amplitude is valid (${peak})`);
-    if (label === "flac") fullFlacBytes = buf.length;
+  // 1) Launch, verify isolated config & speed=1.0 across formats/seek/Unicode
+  for (const [id, filePath] of [["u1", f1], ["fmt4", f4], ["fmt5", f5], ["fmt6", f6]]) {
+    const res = await engine.load({ trackId: id, filePath, speed: 1.0, volume: 0.75 });
+    assert.equal(res.ok, true, `load ${id}`);
+    assert.equal(await engine.sendCommandForTest(["get_property", "speed"]), 1);
+    await engine.seek(0.15);
+    assert.equal(await engine.sendCommandForTest(["get_property", "speed"]), 1);
   }
+  assert.equal(await engine.sendCommandForTest(["get_property", "vid"]), false);
 
-  // Seek offset test (&start=0.5 should return roughly half the frames)
-  const flacPath = fixtures[0][1];
-  const seekUrl = runtime.safePcmUrl(flacPath, 0.5);
-  const seekRes = await fetch(seekUrl);
-  assert.equal(seekRes.status, 200);
-  const seekBuf = Buffer.from(await seekRes.arrayBuffer());
-  assert.ok(seekBuf.length < fullFlacBytes * 0.75, "seek stream returned remaining tail");
-  assert.ok(seekBuf.length > 48000 * 8 * 0.3, "seek stream has remaining audio");
+  // 2) Command timeout / invalid IPC response test
+  await assert.rejects(() => engine.sendCommandForTest(["get_property", "time-pos"], 1), /timeout|mpv/i);
+  await assert.rejects(() => engine.sendCommandForTest(["nonexistent_mpv_cmd"]), /mpv error/i);
 
-  // Auth rejection and missing token rejection
-  const forged = new URL(seekUrl);
-  forged.searchParams.set("t", "bad-token");
-  const denied = await fetch(forged);
-  assert.equal(denied.status, 403);
-  await denied.arrayBuffer();
-
-  const missingTokenUrl = new URL(seekUrl);
-  missingTokenUrl.pathname = "/pcm/nonexistent-token-12345";
-  const notFound = await fetch(missingTokenUrl);
-  assert.equal(notFound.status, 404);
-  await notFound.arrayBuffer();
-
-  // Client abort cleanup + stopAll leaves 0 active FFmpeg processes
-  const abortController = new AbortController();
-  const longPcmRes = await fetch(runtime.safePcmUrl(flacPath), { signal: abortController.signal });
-  const reader = longPcmRes.body.getReader();
-  await reader.read();
-  abortController.abort();
-  await reader.cancel().catch(() => undefined);
-  playbackEngine.stopAll();
+  // 3) 3 consecutive tracks: preloadNext chains 1 -> 2 -> 3 with single transition each and 1 final ended
+  events.length = 0;
+  let queuedThird = false;
+  let resolveSeqDone;
+  const seqDonePromise = new Promise((resolve) => { resolveSeqDone = resolve; });
+  const origSeqCheck = () => {
+    if (!queuedThird && events.some((e) => e.type === "gapless-advance" && e.toTrackId === "seq2")) {
+      queuedThird = true;
+      void engine.preloadNext({ trackId: "seq3", filePath: f3 }).catch(() => undefined);
+    }
+    if (events.some((e) => e.type === "ended" && e.trackId === "seq3")) {
+      resolveSeqDone();
+    }
+  };
+  const pollTimer = setInterval(origSeqCheck, 20);
+  await engine.load({ trackId: "seq1", filePath: f1, speed: 1.0 });
+  await engine.preloadNext({ trackId: "seq2", filePath: f2 });
+  await Promise.race([
+    seqDonePromise,
+    new Promise((_resolve, reject) => setTimeout(() => reject(new Error("Timed out waiting for 3-track mpv sequence")), 5000))
+  ]).finally(() => clearInterval(pollTimer));
+  // Brief quiet window to assert no duplicate trailing ended fires
   await new Promise((r) => setTimeout(r, 120));
-  assert.equal(playbackEngine.getActiveStreamCount(), 0);
+
+  const seqAdvances = events.filter((e) => e.type === "gapless-advance").map((e) => [e.fromTrackId, e.toTrackId]);
+  const seqEndeds = events.filter((e) => e.type === "ended").map((e) => e.trackId);
+  assert.deepEqual(seqAdvances, [["seq1", "seq2"], ["seq2", "seq3"]]);
+  assert.deepEqual(seqEndeds, ["seq3"]);
+  assert.equal(await engine.sendCommandForTest(["get_property", "speed"]), 1);
+
+  // 4) Rapid next/skip + manual stop mid-track never emit spurious ended
+  events.length = 0;
+  await engine.load({ trackId: "skip1", filePath: f1, speed: 1.0 });
+  await engine.load({ trackId: "skip2", filePath: f2, speed: 1.0 });
+  await engine.load({ trackId: "skip3", filePath: f3, speed: 1.0 });
+  await new Promise((r) => setTimeout(r, 40));
+  await engine.stop();
+  await new Promise((r) => setTimeout(r, 150));
+  assert.deepEqual(events.filter((e) => e.type === "ended"), []);
+  assert.equal(engine.getActiveTrackId(), "");
+
+  // 5) Corrupt file error + recovery on subsequent valid load with speed=1.0
+  events.length = 0;
+  await engine.load({ trackId: "bad1", filePath: corrupt, speed: 1.0 });
+  await new Promise((r) => setTimeout(r, 250));
+  assert.ok(events.some((e) => e.type === "error" && e.trackId === "bad1"), "corrupt file triggers track error event");
+  const recovered = await engine.load({ trackId: "ok-after-err", filePath: f1, speed: 1.0 });
+  assert.equal(recovered.ok, true);
+  assert.equal(await engine.sendCommandForTest(["get_property", "speed"]), 1);
+
+  // 6) Forced process crash emits crashed event and recovers on next load, then shutdown cleans up
+  events.length = 0;
+  await engine.sendCommandForTest(["quit"]).catch(() => undefined);
+  await new Promise((r) => setTimeout(r, 250));
+  assert.equal(engine.hasRunningProcess(), false);
+  const relaunched = await engine.load({ trackId: "reopen", filePath: f2, speed: 1.0 });
+  assert.equal(relaunched.ok, true);
+  assert.equal(await engine.sendCommandForTest(["get_property", "speed"]), 1);
+
+  await engine.shutdown();
+  assert.equal(engine.hasRunningProcess(), false);
+  assert.equal(engine.hasIpcConnection(), false);
 });

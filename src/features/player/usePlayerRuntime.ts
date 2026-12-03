@@ -6,7 +6,7 @@ import { AudioEffectRuntime } from "./audio/audioEffectRuntime";
 import { PlaybackTransitionCoordinator } from "./engine/playbackTransitionCoordinator";
 import { PlaybackUrlCache } from "./playbackUrlCache";
 import { HtmlAudioEngine } from "./engine/htmlAudioEngine";
-import type { PcmPlaybackEngine } from "./engine/pcmPlaybackEngine";
+import type { MpvPlaybackEngine } from "./engine/mpvPlaybackEngine";
 import { createPlayerController, type PlayerController } from "./engine/playerController";
 import type { PlaybackUrlResult, Song } from "../library/song.types";
 import type { QueueHistoryItem, RepeatMode } from "./player.types";
@@ -22,7 +22,7 @@ export type UsePlayerRuntimeOptions = {
 
 export function usePlayerRuntime({ defaultVolume, setAudioElementVolume }: UsePlayerRuntimeOptions) {
   const audioRef = useRef<HTMLAudioElement | null>(null);
-  const pcmEngineRef = useRef<PcmPlaybackEngine | null>(null);
+  const mpvEngineRef = useRef<MpvPlaybackEngine | null>(null);
   const [playbackTransition] = useState(() => new PlaybackTransitionCoordinator());
   const playbackTransitionRef = useRef(playbackTransition);
   const [statusText, setStatusText] = useState("ready to play");
@@ -371,7 +371,7 @@ export function usePlayerRuntime({ defaultVolume, setAudioElementVolume }: UsePl
   }
 
   return {
-    ensurePlayerController, flushListeningEvents, listeningHistoryRef, audioRef, pcmEngineRef, playbackTransitionRef,
+    ensurePlayerController, flushListeningEvents, listeningHistoryRef, audioRef, mpvEngineRef, playbackTransitionRef,
     crossfadeIntervalRef, crossfadeAutoStartedRef, crossfadeMainPauseGuardRef,
     crossfadeLastStartAtRef, crossfadeRecoveryTimerRef, crossfadeHandoffRef,
     animationFrameRef, progressLoopTimeoutRef,

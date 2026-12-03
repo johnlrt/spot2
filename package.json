@@ -40,6 +40,7 @@
     "test": "node scripts/run-node-tests.mjs",
     "performance:check": "node scripts/check-performance-budgets.mjs && node scripts/benchmark-hotpaths.mjs && node scripts/benchmark-download-matches.mjs",
     "db:recovery-test": "node scripts/run-electron-node.cjs scripts/test-database-recovery.cjs",
+    "mpv:fetch": "node scripts/fetch-mpv.cjs",
     "hardening:check": "npm run check && npm run performance:check",
     "release:check": "npm run hardening:check && npm run assets:compress:dry && npm run chunks:audit",
     "css:hygiene": "node scripts/css-hygiene.mjs",
@@ -181,6 +182,16 @@
     ],
     "win": {
       "icon": "build/icon.ico",
+      "extraResources": [
+        {
+          "from": "build/mpv/win32-x64",
+          "to": "mpv",
+          "filter": [
+            "mpv.exe",
+            "*.dll"
+          ]
+        }
+      ],
       "target": [
         {
           "target": "nsis",

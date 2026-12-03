@@ -11,7 +11,7 @@ import { useSongRadio } from "./features/player/useSongRadio";
 import { useNotForMe } from "./features/analysis/notForMe";
 import { devPerfStart, devPerfEnd } from "./shared/perf/devPerf";
 import type { PlayerEngineSource } from "./features/player/engine/PlayerEngine";
-import type { PcmEngineTransitionDetail } from "./features/player/engine/pcmPlaybackEngine";
+import type { MpvTransitionDetail } from "./features/player/engine/mpvPlaybackEngine";
 import { useDownloadsRuntime } from "./features/downloads/useDownloadsRuntime";
 import { getDownloadPageState } from "./features/downloads/downloadState";
 import { downloadStatusLabel, spotifyTrackStatusLabel } from "./features/downloads/download.selectors";
@@ -136,7 +136,7 @@ function MainModeApp() {
 
   const playerRuntime = usePlayerRuntime({ defaultVolume: defaultSettings.volume, setAudioElementVolume });
   const {
-    ensurePlayerController, flushListeningEvents, listeningHistoryRef, audioRef, pcmEngineRef, playbackTransitionRef,
+    ensurePlayerController, flushListeningEvents, listeningHistoryRef, audioRef, mpvEngineRef, playbackTransitionRef,
     crossfadeAutoStartedRef, crossfadeMainPauseGuardRef, crossfadeHandoffRef,
     animationFrameRef, progressLoopTimeoutRef,
     pendingPlayRef, resetPlayCountTracker, armPlayCount, tickPlayCountTracker, finishCountedPlay, hasActivePlayCount, stopProgressLoop,
@@ -326,7 +326,6 @@ function MainModeApp() {
 
   function resumeAudioContextSafely() {
     void audioEffectRuntimeRef.current?.resume();
-    void pcmEngineRef.current?.resumeContext();
   }
 
   function repairPlaybackAfterAppReturns(reason: "focus" | "visibility" | "background-tick") {
@@ -1230,7 +1229,9 @@ function MainModeApp() {
     const ensureAnalyser = () => {
       const audio = audioRef.current;
       if (!audio) return null;
-      return pcmEngineRef.current?.getAnalyser() ?? getAudioEffectRuntime().peekAnalyser();
+      // In mpv mode, audio decodes directly in the mpv process rather than Chromium Web Audio.
+      if (mpvEngineRef.current && !mpvEngineRef.current.isDegraded()) return null;
+      return getAudioEffectRuntime().peekAnalyser();
     };
 
     const getBeatTargets = (now: number) => {
@@ -1754,7 +1755,7 @@ function MainModeApp() {
   useEffect(() => {
     if ((!settings.gaplessPlayback && !settings.crossfadeEnabled) || !currentSong) {
       if (nextAudioRef.current?.paused) releaseStandbyAudio();
-      pcmEngineRef.current?.clearNext();
+      mpvEngineRef.current?.clearNext();
     }
   }, [settings.gaplessPlayback, settings.crossfadeEnabled, currentSong?.id]);
 
@@ -1797,8 +1798,8 @@ function MainModeApp() {
 
   function applyPlaybackRateSettings(audio: HTMLAudioElement | null | undefined) {
     if (!audio) return;
-    if (audio === audioRef.current && pcmEngineRef.current && !pcmEngineRef.current.isDegraded()) {
-      pcmEngineRef.current.applyEffects(getAudioEffectInput());
+    if (audio === audioRef.current && mpvEngineRef.current && !mpvEngineRef.current.isDegraded()) {
+      mpvEngineRef.current.applyEffects(getAudioEffectInput());
       return;
     }
     const runtime = getAudioEffectRuntime();
@@ -1855,7 +1856,7 @@ function MainModeApp() {
       })
     }).then((result) => {
       if (result.ok && result.url && song?.filePath) {
-        pcmEngineRef.current?.registerTrackUrl(result.url, {
+        mpvEngineRef.current?.registerTrackUrl(result.url, {
           songId: song.id,
           filePath: song.filePath,
           duration: song.duration
@@ -2220,15 +2221,7 @@ function MainModeApp() {
 
         if (audio.src !== result.url || audio.paused) {
           try {
-            const pcmEngine = pcmEngineRef.current;
-      if (pcmEngine && !pcmEngine.isDegraded() && pcmEngine.getActiveSongId() === currentSong.id) {
-        setCurrentDuration(Math.floor(audio.duration || currentSong.duration || 0));
-        setPlayerError("");
-        setStatusText(`playing ${prettyTitle(currentSong.title, 5)}`);
-        return;
-      }
-
-      if (audio.src !== result.url) {
+            if (audio.src !== result.url) {
               audio.src = result.url;
             }
 
@@ -2252,8 +2245,8 @@ function MainModeApp() {
         return;
       }
 
-      const pcmEngine = pcmEngineRef.current;
-      if (pcmEngine && !pcmEngine.isDegraded() && pcmEngine.getActiveSongId() === currentSong.id) {
+      const mpvEngine = mpvEngineRef.current;
+      if (mpvEngine && !mpvEngine.isDegraded() && mpvEngine.getActiveSongId() === currentSong.id) {
         setCurrentDuration(Math.floor(audio.duration || currentSong.duration || 0));
         setPlayerError("");
         setStatusText(`playing ${prettyTitle(currentSong.title, 5)}`);
@@ -2326,32 +2319,30 @@ function MainModeApp() {
 
   // One cancellable warmup per playback/queue change, not per progress tick.
   useEffect(() => {
-    if (!isPlaying || (!settings.gaplessPlayback && !settings.crossfadeEnabled) || !currentSong) return;
+    if (!isPlaying || !settings.gaplessPlayback || !currentSong) return;
     const owner = currentSong.id;
     const nextSong = getNextPlayableSongForCache();
     if (!nextSong || nextSong.id === owner || !getSongPlaybackSourceKey(nextSong)) {
-      pcmEngineRef.current?.clearNext();
+      mpvEngineRef.current?.clearNext();
       return;
     }
     let cancelled = false;
     let cancelIdle: (() => void) | undefined;
     const allowed = () => !cancelled && playingRef.current && songRef.current?.id === owner &&
-      (settingsRef.current.gaplessPlayback || settingsRef.current.crossfadeEnabled) && !crossfadeAutoStartedRef.current &&
+      settingsRef.current.gaplessPlayback && !crossfadeAutoStartedRef.current &&
       !crossfadeHandoffRef.current && !crossfadeMainPauseGuardRef.current;
     const timer = window.setTimeout(() => {
       cancelIdle = runLocaltifyIdleTask(() => {
         if (!allowed()) return;
-        const pcmEngine = pcmEngineRef.current;
-        if (pcmEngine && !pcmEngine.isDegraded() && nextSong.filePath) {
-          const descriptor = { songId: nextSong.id, filePath: nextSong.filePath, duration: nextSong.duration };
-          if (settingsRef.current.gaplessPlayback && !settingsRef.current.crossfadeEnabled && repeatMode !== "one") {
-            void pcmEngine.armGapless(descriptor);
+        const mpvEngine = mpvEngineRef.current;
+        if (mpvEngine && !mpvEngine.isDegraded() && nextSong.filePath) {
+          if (repeatMode === "one") {
+            mpvEngine.clearNext();
           } else {
-            void pcmEngine.preloadNext(descriptor);
+            void mpvEngine.preloadNext({ songId: nextSong.id, filePath: nextSong.filePath, duration: nextSong.duration });
           }
           return;
         }
-        if (!settingsRef.current.gaplessPlayback) return;
         void resolvePlaybackUrl(nextSong).then(result => {
           if (!allowed() || !result.ok || !result.url || result.fileExists === false) return;
           if (!nextAudioRef.current) {
@@ -2367,7 +2358,7 @@ function MainModeApp() {
       }, 1800);
     }, 650);
     return () => { cancelled = true; window.clearTimeout(timer); cancelIdle?.(); };
-  }, [isPlaying, settings.gaplessPlayback, settings.crossfadeEnabled, currentSong?.id, playQueue, repeatMode, repeatPlaylist,
+  }, [isPlaying, settings.gaplessPlayback, currentSong?.id, playQueue, repeatMode, repeatPlaylist,
     activePlaylist, activePlaylistSongs, playableSongs, songsById, isShuffle, playbackSource, resolvePlaybackUrl]);
 
   function getAutoCrossfadeSeconds() {
@@ -2415,7 +2406,7 @@ function MainModeApp() {
     currentSong, isPlaying, settings, getAutoTransitionTarget, commitAutoTransitionTarget, setAudioElementVolume, applyPlaybackRateSettings, armPlayCount, pushQueueHistory, rememberCurrentSong, resolvePlaybackUrl, getTargetAudioVolume, markSongCompletedForPlayCount, patchSongLocal, getAutoCrossfadeSeconds
   });
 
-  function handlePcmEngineTransition(detail: PcmEngineTransitionDetail, kind: "gapless" | "crossfade") {
+  function handleMpvGaplessAdvance(detail: MpvTransitionDetail) {
     const fromSong = (detail.fromSongId ? songsById.get(detail.fromSongId) : null) || songRef.current || currentSong;
     const toSong = detail.toSongId ? songsById.get(detail.toSongId) : null;
     if (!toSong) return;
@@ -2448,7 +2439,7 @@ function MainModeApp() {
     setCurrentDuration(Math.floor(audioRef.current?.duration || toSong.duration || 0));
     setIsPlaying(true);
     setPlayerError("");
-    setStatusText(kind === "crossfade" ? `crossfading into ${prettyTitle(toSong.title, 5)}` : `playing ${prettyTitle(toSong.title, 5)}`);
+    setStatusText(`playing ${prettyTitle(toSong.title, 5)}`);
     applyAudioQualitySettings(audioRef.current, toSong);
   }
 
@@ -2474,17 +2465,10 @@ function MainModeApp() {
         !settings.reducedMotion &&
         settings.crossfadeEnabled
       ) {
-        const pcmEngine = pcmEngineRef.current;
-        if (pcmEngine && !pcmEngine.isDegraded()) {
-          if (!pcmEngine.isCrossfading()) {
-            const target = getAutoTransitionTarget();
-            if (target?.song?.filePath && target.song.id !== currentSong?.id) {
-              void pcmEngine.startCrossfade(
-                { songId: target.song.id, filePath: target.song.filePath, duration: target.song.duration },
-                crossfadeWindow
-              );
-            }
-          }
+        const mpvEngine = mpvEngineRef.current;
+        if (mpvEngine && !mpvEngine.isDegraded()) {
+          // Crossfade between two HTML <audio> elements is skipped in single-process mpv mode;
+          // mpv handles gapless transitions via preloadNext without dual audio.
           return;
         }
         void startAutoCrossfadeToNext();
@@ -2575,15 +2559,15 @@ function MainModeApp() {
       const safeVolume = getTargetAudioVolume(song);
 
       const handoffActive = crossfadeHandoffRef.current?.songId === song.id;
-      const pcmAlreadyPlayingTarget = Boolean(
+      const usingMpvEngine = Boolean(mpvEngineRef.current && !mpvEngineRef.current.isDegraded());
+      const mpvAlreadyPlayingTarget = Boolean(
         reason === "state-sync" &&
-        pcmEngineRef.current &&
-        !pcmEngineRef.current.isDegraded() &&
-        pcmEngineRef.current.getActiveSongId() === song.id &&
+        usingMpvEngine &&
+        mpvEngineRef.current?.getActiveSongId() === song.id &&
         !audio.paused
       );
       const continuingCrossfadePlayback =
-        pcmAlreadyPlayingTarget ||
+        mpvAlreadyPlayingTarget ||
         handoffActive ||
         (
           reason === "state-sync" &&
@@ -2593,7 +2577,7 @@ function MainModeApp() {
           audio.currentTime > 0.05
         );
 
-      if (continuingCrossfadePlayback && !audio.paused && (pcmAlreadyPlayingTarget || audio.src === playbackUrl.url)) {
+      if (continuingCrossfadePlayback && !audio.paused && (mpvAlreadyPlayingTarget || audio.src === playbackUrl.url)) {
         pendingPlayRef.current = false;
         setIsPlaying(true);
         setPlayerError("");
@@ -2603,7 +2587,8 @@ function MainModeApp() {
         return true;
       }
 
-      setAudioElementVolume(audio, continuingCrossfadePlayback || settings.reducedMotion || !settings.crossfadeEnabled ? safeVolume : 0);
+      const skipCrossfadeRamp = usingMpvEngine || continuingCrossfadePlayback || settings.reducedMotion || !settings.crossfadeEnabled;
+      setAudioElementVolume(audio, skipCrossfadeRamp ? safeVolume : 0);
       applyPlaybackRateSettings(audio);
       audio.preload = "auto";
       resumeAudioContextSafely();
@@ -2626,7 +2611,7 @@ function MainModeApp() {
       }
       pendingPlayRef.current = false;
 
-      if (!continuingCrossfadePlayback && !settings.reducedMotion && settings.crossfadeEnabled && safeVolume > 0) {
+      if (!skipCrossfadeRamp && safeVolume > 0) {
         fadeAudio(safeVolume, Math.max(120, Number(settings.crossfadeSeconds || 1.6) * 1000));
       } else {
         setAudioElementVolume(audio, safeVolume);
@@ -5092,7 +5077,7 @@ function MainModeApp() {
     },
     playbackAudio: {
       audioRef,
-      pcmEngineRef,
+      mpvEngineRef,
       currentSong: visualCurrentSong,
       songRef,
       pendingPlayRef,
@@ -5103,8 +5088,7 @@ function MainModeApp() {
       handleAudioPause,
       handleAudioTimeUpdate,
       handleAudioEnded,
-      onGaplessAdvance: (detail) => handlePcmEngineTransition(detail, "gapless"),
-      onCrossfadeComplete: (detail) => handlePcmEngineTransition(detail, "crossfade"),
+      onGaplessAdvance: (detail) => handleMpvGaplessAdvance(detail),
       setIsPlaying,
       saveDuration,
       tickPlayCountTracker,
@@ -5122,9 +5106,9 @@ function MainModeApp() {
         const audio = audioRef.current;
         const failedSong = songRef.current || currentSong;
         const errorCode = audio?.error?.code;
-        const usingPcmEngine = Boolean(pcmEngineRef.current && !pcmEngineRef.current.isDegraded());
+        const usingMpvEngine = Boolean(mpvEngineRef.current && !mpvEngineRef.current.isDegraded());
         if (
-          !usingPcmEngine &&
+          !usingMpvEngine &&
           audio &&
           failedSong &&
           (errorCode === 3 || errorCode === 4) &&

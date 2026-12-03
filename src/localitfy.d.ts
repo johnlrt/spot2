@@ -326,33 +326,56 @@ declare global {
     error?: string;
   };
 
-  type LocalitfyPlaybackEngineStatus = {
+  type LocalitfyMpvStatus = {
     ok: boolean;
-    engine: "localtify-pcm";
+    engine: "mpv";
     available: boolean;
-    sampleRate: number;
-    channels: number;
-    sampleFormat: "f32le";
-    activeStreams: number;
+    running: boolean;
+    source?: string;
+    audioDevice?: string;
     reason?: string;
   };
 
-  type LocalitfyPlaybackEngineOpenResult = {
+  type LocalitfyMpvCommandPayload =
+    | {
+        action: "load";
+        trackId: string;
+        filePath: string;
+        startSeconds?: number;
+        paused?: boolean;
+        volume?: number;
+        muted?: boolean;
+        speed?: number;
+        preservesPitch?: boolean;
+      }
+    | { action: "preloadNext"; trackId: string; filePath: string }
+    | { action: "clearNext" | "play" | "pause" | "stop" }
+    | { action: "seek"; position: number }
+    | { action: "setVolume"; volume: number }
+    | { action: "setMuted"; muted: boolean }
+    | { action: "setSpeed"; speed: number; preservesPitch?: boolean };
+
+  type LocalitfyMpvCommandResult = {
     ok: boolean;
-    engine: "localtify-pcm";
-    available?: boolean;
+    trackId?: string;
+    generation?: number;
+    speed?: number;
+    position?: number;
     fileExists?: boolean;
-    filePath?: string;
-    pcmUrl?: string;
-    duration?: number;
-    sampleRate?: number;
-    channels?: number;
-    sampleFormat?: "f32le";
-    sourceSampleRate?: number;
-    sourceChannels?: number;
-    codec?: string;
-    cacheTtlMs?: number;
     error?: string;
+  };
+
+  type LocalitfyMpvEvent = {
+    type: "loaded" | "gapless-advance" | "ended" | "error" | "time-pos" | "duration" | "pause" | "speed" | "volume" | "audio-device" | "seeked" | "crashed";
+    trackId?: string;
+    generation?: number;
+    fromTrackId?: string;
+    toTrackId?: string;
+    filePath?: string;
+    duration?: number;
+    value?: number | boolean | string;
+    message?: string;
+    reason?: string;
   };
 
   type LocalitfyMetadataRepairResult = {
@@ -480,9 +503,9 @@ declare global {
         covers?: Record<string, unknown>;
       }>;
       resolvePlaybackUrl: (payload: { filePath: string; songId?: string; fallbackUrl?: string; force?: boolean; transcode?: boolean }) => Promise<LocalitfyPlaybackUrlResult>;
-      playbackEngineStatus?: () => Promise<LocalitfyPlaybackEngineStatus>;
-      playbackEngineOpen?: (payload: { filePath: string; startSeconds?: number }) => Promise<LocalitfyPlaybackEngineOpenResult>;
-      playbackEngineStop?: () => Promise<{ ok: boolean }>;
+      mpvStatus?: () => Promise<LocalitfyMpvStatus>;
+      mpvCommand?: (payload: LocalitfyMpvCommandPayload) => Promise<LocalitfyMpvCommandResult>;
+      onMpvEvent?: (callback: (event: LocalitfyMpvEvent) => void) => () => void;
 
       importSongs: () => Promise<Song[]>;
       repairMissingMetadata: (payload?: Record<string, unknown>) => Promise<LocalitfyMetadataRepairResult>;

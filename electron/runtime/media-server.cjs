@@ -33,7 +33,7 @@ function parseMediaByteRange(rawHeader, total) {
 }
 
 
-function createMediaServerRuntime({ protocol, net, getFileInfoCached, fileExists, audioEngine = null, playbackEngine = null, now = Date.now }) {
+function createMediaServerRuntime({ protocol, net, getFileInfoCached, fileExists, audioEngine = null, now = Date.now }) {
   if (!protocol || !net) throw new Error("media server runtime requires Electron protocol and net");
   if (typeof getFileInfoCached !== "function" || typeof fileExists !== "function") {
     throw new Error("media server runtime requires file info helpers");
@@ -75,7 +75,6 @@ function createMediaServerRuntime({ protocol, net, getFileInfoCached, fileExists
     res.setHeader("Cross-Origin-Resource-Policy", "cross-origin");
     res.setHeader("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
     res.setHeader("Access-Control-Allow-Headers", "Range, Content-Type");
-    res.setHeader("Access-Control-Expose-Headers", "X-Localtify-Sample-Rate, X-Localtify-Channels, X-Localtify-Sample-Format");
   }
 
   function addMediaResponseHeaders(res, filePath, versioned = false) {
@@ -253,23 +252,11 @@ function createMediaServerRuntime({ protocol, net, getFileInfoCached, fileExists
             res.end("media access denied");
             return;
           }
-          const isPcmRoute = requestUrl.pathname.startsWith("/pcm/");
-          const tokenPrefix = isPcmRoute ? /^\/pcm\/?/ : /^\/media\/?/;
-          const token = decodeURIComponent(requestUrl.pathname.replace(tokenPrefix, "").replace(/^\/+/, "").split("/")[0] || "");
+          const token = decodeURIComponent(requestUrl.pathname.replace(/^\/media\/?/, "").replace(/^\/+/, "").split("/")[0] || "");
           const filePath = resolveMediaToken(token);
           if (!filePath) {
             res.writeHead(404, { "content-type": "text/plain; charset=utf-8" });
             res.end("media token expired or not found");
-            return;
-          }
-          if (isPcmRoute) {
-            if (!playbackEngine) {
-              res.writeHead(503, { "content-type": "text/plain; charset=utf-8" });
-              res.end("pcm playback engine unavailable");
-              return;
-            }
-            const startSeconds = Math.max(0, Number(requestUrl.searchParams.get("start")) || 0);
-            playbackEngine.streamPcm(req, res, filePath, { startSeconds });
             return;
           }
           const versioned = requestUrl.searchParams.has("v");
@@ -331,7 +318,6 @@ function createMediaServerRuntime({ protocol, net, getFileInfoCached, fileExists
     cancelStart?.();
     cancelStart = null;
     audioEngine?.stop?.();
-    playbackEngine?.stopAll?.();
     const server = mediaServer;
     mediaServer = null;
     mediaServerPort = 0;
@@ -373,22 +359,12 @@ function createMediaServerRuntime({ protocol, net, getFileInfoCached, fileExists
     return options?.transcode ? baseUrl + "&transcode=1" : baseUrl;
   }
 
-  function safePcmUrl(filePath, startSeconds = 0) {
-    const tokenInfo = createMediaToken(filePath);
-    if (!tokenInfo || !mediaServerPort) return "";
-    const safeStart = Number.isFinite(startSeconds) && startSeconds > 0 ? startSeconds : 0;
-    const baseUrl = "http://" + MEDIA_SERVER_HOST + ":" + mediaServerPort + "/pcm/" +
-      encodeURIComponent(tokenInfo.token) + "?t=" + mediaServerToken + "&v=" + encodeURIComponent(tokenInfo.version);
-    return safeStart > 0 ? `${baseUrl}&start=${encodeURIComponent(safeStart.toFixed(6))}` : baseUrl;
-  }
-
   return {
     tokenTtlMs: MEDIA_TOKEN_TTL_MS,
     start,
     stop,
     registerProtocol,
     safeMediaUrl,
-    safePcmUrl,
     getMediaFileVersion,
     clearTokens,
     getPort: () => mediaServerPort

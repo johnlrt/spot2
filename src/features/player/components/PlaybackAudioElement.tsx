@@ -3,11 +3,11 @@ import type { MutableRefObject, SyntheticEvent } from "react";
 import type { ListeningOutcome } from "../listeningHistory";
 import type { Song } from "../../library/song.types";
 import { getSongPlaybackSourceKey } from "../../library";
-import { PcmPlaybackEngine, type PcmEngineTransitionDetail } from "../engine/pcmPlaybackEngine";
+import { MpvPlaybackEngine, type MpvTransitionDetail } from "../engine/mpvPlaybackEngine";
 
 export type PlaybackAudioElementProps = {
   audioRef: MutableRefObject<HTMLAudioElement | null>;
-  pcmEngineRef?: MutableRefObject<PcmPlaybackEngine | null>;
+  mpvEngineRef?: MutableRefObject<MpvPlaybackEngine | null>;
   currentSong: Song | null;
   songRef: MutableRefObject<Song | null>;
   pendingPlayRef: MutableRefObject<boolean>;
@@ -18,8 +18,7 @@ export type PlaybackAudioElementProps = {
   handleAudioPause?: () => unknown;
   handleAudioTimeUpdate?: (event: SyntheticEvent<HTMLAudioElement>) => unknown;
   handleAudioEnded?: () => unknown;
-  onGaplessAdvance?: (detail: PcmEngineTransitionDetail) => unknown;
-  onCrossfadeComplete?: (detail: PcmEngineTransitionDetail) => unknown;
+  onGaplessAdvance?: (detail: MpvTransitionDetail) => unknown;
   setIsPlaying: (playing: boolean) => void;
   saveDuration: (duration: number) => unknown;
   tickPlayCountTracker: (time: number) => unknown;
@@ -41,7 +40,7 @@ export type PlaybackAudioElementProps = {
 
 export default function PlaybackAudioElement(props: PlaybackAudioElementProps) {
   const {
-    audioRef, pcmEngineRef, currentSong, songRef, pendingPlayRef, playbackUrlCacheRef, timeRef,
+    audioRef, mpvEngineRef, currentSong, songRef, pendingPlayRef, playbackUrlCacheRef, timeRef,
     handleCanPlay, handlePlaying, handleAudioPause, handleAudioTimeUpdate, handleAudioEnded,
     setIsPlaying, saveDuration, tickPlayCountTracker, markSongCompletedForPlayCount, patchSongLocal,
     playNext, setPlayerError, getAudioErrorText, setStatusText, resetPlayCountTracker,
@@ -49,25 +48,25 @@ export default function PlaybackAudioElement(props: PlaybackAudioElementProps) {
   } = props;
 
   const fallbackAudioRef = useRef<HTMLAudioElement | null>(null);
-  const activePcmEngineRef = useRef<PcmPlaybackEngine | null>(null);
+  const activeMpvEngineRef = useRef<MpvPlaybackEngine | null>(null);
   const degradedToHtmlRef = useRef(false);
   const propsRef = useRef(props);
   propsRef.current = props;
 
   useLayoutEffect(() => {
-    const canUsePcm =
+    const canUseMpv =
       !degradedToHtmlRef.current &&
       typeof window !== "undefined" &&
-      typeof window.localitfy?.playbackEngineOpen === "function" &&
-      typeof AudioWorkletNode === "function";
+      typeof window.localitfy?.mpvCommand === "function" &&
+      typeof window.localitfy?.mpvStatus === "function";
 
-    if (!canUsePcm) {
+    if (!canUseMpv) {
       audioRef.current = fallbackAudioRef.current;
-      if (pcmEngineRef) pcmEngineRef.current = null;
+      if (mpvEngineRef) mpvEngineRef.current = null;
       return;
     }
 
-    const engine = new PcmPlaybackEngine({
+    const engine = new MpvPlaybackEngine({
       onCanPlay: () => propsRef.current.handleCanPlay(),
       onPlaying: () => propsRef.current.handlePlaying(),
       onPlay: () => {
@@ -117,9 +116,6 @@ export default function PlaybackAudioElement(props: PlaybackAudioElementProps) {
       onGaplessAdvance: (detail) => {
         propsRef.current.onGaplessAdvance?.(detail);
       },
-      onCrossfadeComplete: (detail) => {
-        propsRef.current.onCrossfadeComplete?.(detail);
-      },
       onError: () => {
         const latest = propsRef.current;
         if (latest.onPlaybackError?.() === true) return;
@@ -138,19 +134,20 @@ export default function PlaybackAudioElement(props: PlaybackAudioElementProps) {
         window.localitfy?.clearDiscordActivity?.().catch(() => undefined);
       },
       onFallbackToHtmlAudio: (reason) => {
-        console.warn("[localtify pcm engine] falling back to HTML audio:", reason);
+        console.warn("[localtify mpv engine] falling back to HTML audio:", reason);
         degradedToHtmlRef.current = true;
         const latest = propsRef.current;
-        const previousFacade = activePcmEngineRef.current?.asMediaElement();
+        const previousFacade = activeMpvEngineRef.current?.asMediaElement();
         const savedUrl = previousFacade?.src || "";
         const wantPlay = Boolean(previousFacade && !previousFacade.paused) || latest.pendingPlayRef.current;
-        activePcmEngineRef.current?.destroy();
-        activePcmEngineRef.current = null;
-        if (latest.pcmEngineRef) latest.pcmEngineRef.current = null;
+        activeMpvEngineRef.current?.destroy();
+        activeMpvEngineRef.current = null;
+        if (latest.mpvEngineRef) latest.mpvEngineRef.current = null;
         const domAudio = fallbackAudioRef.current;
         latest.audioRef.current = domAudio;
         if (domAudio && savedUrl) {
           domAudio.src = savedUrl;
+          domAudio.playbackRate = 1;
           domAudio.load();
           if (wantPlay) {
             latest.pendingPlayRef.current = true;
@@ -160,8 +157,8 @@ export default function PlaybackAudioElement(props: PlaybackAudioElementProps) {
       }
     });
 
-    activePcmEngineRef.current = engine;
-    if (pcmEngineRef) pcmEngineRef.current = engine;
+    activeMpvEngineRef.current = engine;
+    if (mpvEngineRef) mpvEngineRef.current = engine;
     audioRef.current = engine.asMediaElement();
     const songHint = propsRef.current.songRef.current || propsRef.current.currentSong;
     if (songHint?.filePath) {
@@ -169,15 +166,15 @@ export default function PlaybackAudioElement(props: PlaybackAudioElementProps) {
     }
 
     return () => {
-      activePcmEngineRef.current = null;
-      if (pcmEngineRef) pcmEngineRef.current = null;
+      activeMpvEngineRef.current = null;
+      if (mpvEngineRef) mpvEngineRef.current = null;
       audioRef.current = fallbackAudioRef.current;
       engine.destroy();
     };
-  }, [audioRef, pcmEngineRef]);
+  }, [audioRef, mpvEngineRef]);
 
   useEffect(() => {
-    const engine = activePcmEngineRef.current;
+    const engine = activeMpvEngineRef.current;
     if (!engine) return;
     if (currentSong?.filePath) {
       engine.setCurrentTrackHint({ songId: currentSong.id, filePath: currentSong.filePath, duration: currentSong.duration });
@@ -190,7 +187,7 @@ export default function PlaybackAudioElement(props: PlaybackAudioElementProps) {
     <audio
       ref={(element) => {
         fallbackAudioRef.current = element;
-        if (!activePcmEngineRef.current) {
+        if (!activeMpvEngineRef.current) {
           audioRef.current = element;
         }
       }}
