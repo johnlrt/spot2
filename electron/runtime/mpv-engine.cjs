@@ -125,6 +125,7 @@ function createMpvPlaybackEngine({
   let currentMuted = false;
   let currentAudioDevice = "";
   let currentDuration = 0;
+  let desiredPaused = true;
 
   const pendingRequests = new Map();
 
@@ -347,6 +348,7 @@ function createMpvPlaybackEngine({
         emit({ type: "duration", trackId: snap.trackId, generation: snap.generation, value: msg.data });
       } else if (prop === "pause") {
         if (typeof msg.data !== "boolean") return;
+        if (msg.data !== desiredPaused) return;
         emit({ type: "pause", trackId: snap.trackId, generation: snap.generation, value: msg.data });
       } else if (prop === "speed") {
         if (typeof msg.data !== "number" || !Number.isFinite(msg.data)) return;
@@ -570,6 +572,7 @@ function createMpvPlaybackEngine({
     currentMuted = safeMuted;
     currentDuration = 0;
     lastTimePosEmitAt = 0;
+    desiredPaused = Boolean(paused);
 
     const generation = ++generationCounter;
     nextTrack = null;
@@ -628,12 +631,14 @@ function createMpvPlaybackEngine({
   }
 
   async function play() {
+    desiredPaused = false;
     await ensureStarted();
     await sendCommand(["set_property", "pause", false]);
     return { ok: true };
   }
 
   async function pause() {
+    desiredPaused = true;
     if (!started) return { ok: true };
     await sendCommand(["set_property", "pause", true]);
     return { ok: true };
@@ -688,6 +693,7 @@ function createMpvPlaybackEngine({
     activeTrack = null;
     nextTrack = null;
     currentDuration = 0;
+    desiredPaused = true;
     if (!started) return { ok: true };
     await sendCommand(["stop"]).catch(() => undefined);
     await trimTrailingPlaylist();

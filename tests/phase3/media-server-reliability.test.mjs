@@ -510,13 +510,18 @@ test("mpv engine JSON IPC supports Unicode paths, speed=1.0 invariant, 3-track g
 
   assert.equal(engine.getStatus().available, true);
 
-  // 1) Launch, verify isolated config & speed=1.0 across formats/seek/Unicode
+  // 1) Launch, verify isolated config & speed=1.0 across formats/seek/Unicode + A -> B -> C -> D play state
   for (const [id, filePath] of [["u1", f1], ["fmt4", f4], ["fmt5", f5], ["fmt6", f6]]) {
-    const res = await engine.load({ trackId: id, filePath, speed: 1.0, volume: 0.75 });
+    const loadEventsStart = events.length;
+    const res = await engine.load({ trackId: id, filePath, speed: 1.0, volume: 0.75, paused: false });
     assert.equal(res.ok, true, `load ${id}`);
+    assert.equal(engine.getActiveTrackId(), id);
+    assert.equal(await engine.sendCommandForTest(["get_property", "pause"]), false, `pause must be false for ${id}`);
     assert.equal(await engine.sendCommandForTest(["get_property", "speed"]), 1);
     await engine.seek(0.15);
     assert.equal(await engine.sendCommandForTest(["get_property", "speed"]), 1);
+    const spuriousPauses = events.slice(loadEventsStart).filter((e) => e.type === "pause" && e.value === true);
+    assert.deepEqual(spuriousPauses, [], `no spurious pause=true events during unpaused load of ${id}`);
   }
   assert.equal(await engine.sendCommandForTest(["get_property", "vid"]), false);
 

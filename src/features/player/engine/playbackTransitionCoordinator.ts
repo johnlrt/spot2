@@ -6,11 +6,12 @@ export class PlaybackTransitionCoordinator {
   private state: PlaybackSnapshot = { phase: "idle", sourceId: "", generation: 0, targetId: "", beforeSeek: "idle", beforeCrossfade: "idle" };
   snapshot(): Readonly<PlaybackSnapshot> { return { ...this.state }; }
   requestPlay(id: string): number {
-    if (this.state.sourceId !== id || ["paused", "ended", "error", "idle"].includes(this.state.phase)) {
+    const trackChanged = this.state.sourceId !== id;
+    if (trackChanged || ["paused", "ended", "error", "idle"].includes(this.state.phase)) {
       this.state.sourceId = id;
       this.state.generation++;
     }
-    if (!this.state.targetId && this.state.phase !== "playing") this.state.phase = "loading";
+    if (!this.state.targetId && (trackChanged || this.state.phase !== "playing")) this.state.phase = "loading";
     return this.state.generation;
   }
   isCurrent(generation: number, id: string) {

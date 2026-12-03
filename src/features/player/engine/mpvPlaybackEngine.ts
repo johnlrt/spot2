@@ -262,14 +262,7 @@ export class MpvPlaybackEngine {
       }
       case "pause": {
         const paused = Boolean(event.value);
-        if (paused === this.pausedValue) break;
-        this.pausedValue = paused;
-        if (paused) {
-          if (!this.endedValue) this.emitEvent("pause");
-        } else {
-          this.emitEvent("play");
-          if (this.readyStateValue >= 2) this.emitEvent("playing");
-        }
+        if (this.pendingLoadPromise || paused !== this.pausedValue) break;
         break;
       }
       case "seeked": {

@@ -87,3 +87,71 @@ test("failed or aborted GPU compilation releases the registered view", async () 
   await compileGlassView(async()=>{},release,new AbortController().signal);
   assert.equal(releases,2,"successful views remain registered until their owner releases them");
 });
+
+test("library track rows play on single click, ignore inner controls/double-clicks, and respect selection mode", () => {
+  const noop = () => null;
+  const { shouldIgnoreTrackRowClick, handleTrackRowActivate, SongRowItem } = compile("src/features/library/components/SongRows.tsx", {
+    "./trackPointerSession": { trackReorderDirection: () => null },
+    "./TrackRow": {
+      TrackRow: ({ children, ...props }) => React.createElement("article", props, children),
+      TrackIndex: noop,
+      TrackLike: noop,
+      TrackAdd: noop,
+      TrackDuration: ({ formatted }) => React.createElement("span", null, formatted)
+    },
+    "lucide-react": { GripVertical: noop },
+    "../../../shared/hooks/usePageVirtualizer": { usePageVirtualizer: () => ({}) },
+    "../../covers/Cover": { Cover: noop },
+    "../../../shared/ui/LocaltifyViewUi": { MascotStateArt: noop },
+    "../../../shared/utils/format": { formatTime: () => "3:20" },
+    "../TrackMetadata": { TrackMetadata: noop }
+  });
+
+  const makeTarget = (matchedSelector = "") => ({
+    closest: (selector) => (matchedSelector && selector.includes(matchedSelector) ? {} : null)
+  });
+
+  // Single left click on non-interactive row content (e.g., duration span / row surface) triggers play
+  assert.equal(shouldIgnoreTrackRowClick({ button: 0, detail: 1, defaultPrevented: false, target: makeTarget("") }), false);
+  // Double click or non-primary button or interactive child is ignored
+  assert.equal(shouldIgnoreTrackRowClick({ button: 0, detail: 2, defaultPrevented: false, target: makeTarget("") }), true);
+  assert.equal(shouldIgnoreTrackRowClick({ button: 2, detail: 1, defaultPrevented: false, target: makeTarget("") }), true);
+  assert.equal(shouldIgnoreTrackRowClick({ button: 0, detail: 1, defaultPrevented: true, target: makeTarget("") }), true);
+  for (const selector of ["button", "input", '[role="menuitem"]', '[role="checkbox"]', ".songRowDragHandle"]) {
+    assert.equal(shouldIgnoreTrackRowClick({ button: 0, detail: 1, defaultPrevented: false, target: makeTarget(selector) }), true);
+  }
+
+  const calls = [];
+  handleTrackRowActivate("song-1", (id, play) => calls.push(["play", id, play]));
+  handleTrackRowActivate("song-1", (id, play) => calls.push(["play", id, play]), (id) => calls.push(["toggle", id]));
+  assert.deepEqual(calls, [["play", "song-1", true], ["toggle", "song-1"]]);
+
+  const played = [];
+  const rowEl = SongRowItem.type({
+    song: { id: "song-42", title: "Track 42", artist: "Artist", duration: 200, fileExists: true },
+    index: 0,
+    active: false,
+    isPlaying: false,
+    isDragging: false,
+    isDropTarget: false,
+    libraryDropSide: "before",
+    draggedSongTitle: "",
+    onSelectSong: (id, shouldPlay) => played.push([id, shouldPlay]),
+    onToggleLike: noop,
+    onOpenPlaylistPicker: noop,
+    onStartSongDrag: noop,
+    onDragOverSong: noop,
+    onDragLeaveSong: noop,
+    onDropSong: noop,
+    onDragEnd: noop
+  });
+  rowEl.props.onClick({ button: 0, detail: 1, defaultPrevented: false, target: makeTarget("") });
+  rowEl.props.onClick({ button: 0, detail: 2, defaultPrevented: false, target: makeTarget("") });
+  rowEl.props.onClick({ button: 0, detail: 1, defaultPrevented: false, target: makeTarget("button") });
+  assert.deepEqual(played, [["song-42", true]]);
+
+  const app = fs.readFileSync("src/App.tsx", "utf8");
+  const selectFn = app.slice(app.indexOf("async function selectSong("), app.indexOf("function requestLibraryGridSongSelect("));
+  assert.match(selectFn, /if \(!audio\.ended && \(!audio\.paused \|\| pendingPlayRef\.current\)\) \{\s*return;\s*\}/);
+  assert.match(selectFn, /if \(audio\.ended\) \{[\s\S]*audio\.currentTime = 0;/);
+});

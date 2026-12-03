@@ -25,6 +25,34 @@ export type SongInteractionHandlers = {
   onDragEnd: () => void;
 };
 
+const INTERACTIVE_ROW_CHILD_SELECTOR =
+  'button, a, input, select, textarea, [role="button"], [role="menuitem"], [role="checkbox"], [role="switch"], .songRowDragHandle';
+
+export function shouldIgnoreTrackRowClick(event: {
+  defaultPrevented?: boolean;
+  button?: number;
+  detail?: number;
+  target?: unknown;
+}): boolean {
+  if (event.defaultPrevented) return true;
+  if (typeof event.button === "number" && event.button !== 0) return true;
+  if (typeof event.detail === "number" && event.detail > 1) return true;
+  const target = event.target as { closest?: (selector: string) => unknown } | null | undefined;
+  return Boolean(target && typeof target.closest === "function" && target.closest(INTERACTIVE_ROW_CHILD_SELECTOR));
+}
+
+export function handleTrackRowActivate(
+  songId: string,
+  onSelectSong: (songId: string, shouldPlay?: boolean) => void,
+  onToggleSelection?: (id: string) => void
+): void {
+  if (onToggleSelection) {
+    onToggleSelection(songId);
+  } else {
+    onSelectSong(songId, true);
+  }
+}
+
 export type SongRowItemProps = SongInteractionHandlers & {
   song: Song;
   index: number;
@@ -94,11 +122,15 @@ export const SongRowItem = memo(function SongRowItem({
       onDrop={(event) => onDropSong(event, song.id)}
       onDragEnd={onDragEnd}
       onContextMenu={(event) => onOpenSongContextMenu?.(event, song)}
+      onClick={(event) => {
+        if (shouldIgnoreTrackRowClick(event)) return;
+        handleTrackRowActivate(song.id, onSelectSong, onToggleSelection);
+      }}
       title={isMissingFile ? "Local audio file missing" : draggedSongTitle ? `dragging ${draggedSongTitle}` : undefined}
       style={{ "--stagger": `${Math.min(index, 20) * 18}ms` } as CSSProperties}
     >
       {!onToggleSelection && onPointerStartSongDrag ? <span className="songRowDragHandle" aria-hidden="true"><GripVertical size={14} strokeWidth={2} /></span> : null}
-      <button className="songButton" type="button" disabled={isMissingFile && !onToggleSelection} aria-pressed={onToggleSelection ? Boolean(selected) : undefined} aria-current={!onToggleSelection && active ? "true" : undefined} aria-keyshortcuts={moveAdjacent && !onToggleSelection ? "Alt+ArrowUp Alt+ArrowDown" : undefined} aria-label={`${onToggleSelection ? (selected ? "Deselect" : "Select") : "Play"} ${song.title}`} onClick={() => onToggleSelection ? onToggleSelection(song.id) : onSelectSong(song.id, true)}>
+      <button className="songButton" type="button" disabled={isMissingFile && !onToggleSelection} aria-pressed={onToggleSelection ? Boolean(selected) : undefined} aria-current={!onToggleSelection && active ? "true" : undefined} aria-keyshortcuts={moveAdjacent && !onToggleSelection ? "Alt+ArrowUp Alt+ArrowDown" : undefined} aria-label={`${onToggleSelection ? (selected ? "Deselect" : "Select") : "Play"} ${song.title}`} onClick={(event) => { event.stopPropagation(); if (event.detail > 1) return; handleTrackRowActivate(song.id, onSelectSong, onToggleSelection); }}>
         <span className="songIndex"><TrackIndex index={index} active={active} playing={isPlaying} selection={onToggleSelection ? Boolean(selected) : undefined} /></span>
 
         <Cover song={song} className="songArt" />

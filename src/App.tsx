@@ -2253,6 +2253,10 @@ function MainModeApp() {
         return;
       }
 
+      if (playingRef.current || pendingPlayRef.current) {
+        return;
+      }
+
       if (audio.src !== result.url) {
         stopCrossfadeAuto();
         audio.pause();
@@ -2594,14 +2598,14 @@ function MainModeApp() {
       resumeAudioContextSafely();
       effectiveVolumeRef.current = safeVolume;
 
+      pendingPlayRef.current = true;
+
       if (playerController) {
         playerController.load(buildPlayerEngineSource(song, playbackUrl.url));
       } else if (audio.src !== playbackUrl.url) {
         audio.src = playbackUrl.url;
         audio.load();
       }
-
-      pendingPlayRef.current = true;
 
       await (playerController ? playerController.play() : audio.play());
       if (!playbackTransitionRef.current.isCurrent(generation, song.id)) {
@@ -3625,22 +3629,32 @@ function MainModeApp() {
       setActivePlaylistId(null);
     }
 
-    listeningHistoryRef.current?.finish("replaced");
-
     if (sameSong && audio) {
-      stopCrossfadeAuto();
-      crossfadeHandoffRef.current = null;
-      audio.currentTime = 0;
-      timeRef.current = 0;
-      setCurrentTime(0);
-
-      if (shouldPlay) {
-        armPlayCount(songId, 0);
-        await startAudioPlayback("same-song");
+      if (!shouldPlay) {
+        return;
       }
 
+      if (!audio.ended && (!audio.paused || pendingPlayRef.current)) {
+        return;
+      }
+
+      stopCrossfadeAuto();
+      crossfadeHandoffRef.current = null;
+
+      if (audio.ended) {
+        listeningHistoryRef.current?.finish("replaced");
+        audio.currentTime = 0;
+        timeRef.current = 0;
+        setCurrentTime(0);
+        armPlayCount(songId, 0);
+      }
+
+      pendingPlayRef.current = true;
+      await startAudioPlayback("same-song");
       return;
     }
+
+    listeningHistoryRef.current?.finish("replaced");
 
     pendingPlayRef.current = shouldPlay;
     if (shouldPlay) {

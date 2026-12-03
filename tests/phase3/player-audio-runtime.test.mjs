@@ -276,3 +276,170 @@ test("PlaybackSettings disables incompatible DSP/crossfade controls when mpv bac
   assert.match(playbackSettings, /disabled=\{mpvActive\}/);
   assert.match(playbackSettings, /disabled=\{mpvActive \|\| !settings\.crossfadeEnabled\}/);
 });
+
+test("MpvPlaybackEngine starts A -> B -> C -> D on every selection, ignores stale pause echoes, and HtmlAudioEngine switches cleanly", async () => {
+  const mpvSource = read("src/features/player/engine/mpvPlaybackEngine.ts");
+  const fxSource = read("src/features/player/audio/audioEffectRuntime.ts");
+  const htmlSource = read("src/features/player/engine/htmlAudioEngine.ts");
+
+  const fxJs = ts.transpileModule(fxSource, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
+  const fxMod = { exports: {} };
+  new Function("module", "exports", "require", fxJs)(
+    fxMod,
+    fxMod.exports,
+    () => ({ clampFinite: (v, min, max) => Math.max(min, Math.min(max, v)) })
+  );
+
+  const mpvJs = ts.transpileModule(mpvSource, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
+  const mpvMod = { exports: {} };
+  new Function("module", "exports", "require", mpvJs)(
+    mpvMod,
+    mpvMod.exports,
+    (id) => id.includes("audioEffectRuntime") ? fxMod.exports : { clampFinite: (v, min, max) => Math.max(min, Math.min(max, v)) }
+  );
+  const { MpvPlaybackEngine } = mpvMod.exports;
+
+  const commands = [];
+  let emitEvent = () => undefined;
+  let gen = 0;
+  let releasePendingLoad = null;
+  let notifyLoadHeld = null;
+  let holdNextLoad = false;
+
+  const bridge = {
+    mpvStatus: async () => ({ ok: true, engine: "mpv", available: true, running: true }),
+    mpvCommand: async (payload) => {
+      commands.push(payload);
+      if (payload.action === "load") {
+        const currentGen = ++gen;
+        if (holdNextLoad) {
+          holdNextLoad = false;
+          await new Promise((resolve) => {
+            releasePendingLoad = resolve;
+            notifyLoadHeld?.();
+            notifyLoadHeld = null;
+          });
+        }
+        return { ok: true, trackId: payload.trackId, generation: currentGen, speed: payload.speed };
+      }
+      return { ok: true };
+    },
+    onMpvEvent: (cb) => {
+      emitEvent = cb;
+      return () => { emitEvent = () => undefined; };
+    }
+  };
+
+  let pauseEvents = 0;
+  let playEvents = 0;
+  const engine = new MpvPlaybackEngine({
+    onPlay: () => { playEvents += 1; },
+    onPause: () => { pauseEvents += 1; }
+  }, bridge);
+  const audio = engine.asMediaElement();
+
+  for (const id of ["a", "b", "c", "d"]) {
+    engine.registerTrackUrl(`http://127.0.0.1:9/media/${id}`, { songId: id, filePath: `C:\\Music\\${id}.flac`, duration: 120 });
+  }
+
+  // Sequential A -> B -> C -> D: each load receives paused=false, and stale mpv pause=true echoes are ignored
+  for (const id of ["a", "b", "c", "d"]) {
+    audio.src = `http://127.0.0.1:9/media/${id}`;
+    await audio.play();
+    emitEvent({ type: "pause", trackId: id, generation: gen, value: true });
+    assert.equal(audio.paused, false, `track ${id} must remain unpaused`);
+    assert.equal(pauseEvents, 0, `stale pause echo must not fire for ${id}`);
+    assert.equal(engine.getActiveSongId(), id);
+  }
+  assert.deepEqual(
+    commands.filter((c) => c.action === "load").map((c) => [c.trackId, c.paused]),
+    [["a", false], ["b", false], ["c", false], ["d", false]]
+  );
+
+  // Repeat click while playing does not send a redundant load; pausing then calling play resumes same track
+  const loadsBeforeRepeat = commands.filter((c) => c.action === "load").length;
+  audio.src = "http://127.0.0.1:9/media/d";
+  await audio.play();
+  assert.equal(commands.filter((c) => c.action === "load").length, loadsBeforeRepeat);
+  audio.pause();
+  assert.equal(audio.paused, true);
+  assert.equal(pauseEvents, 1);
+  const playEventsBeforeResume = playEvents;
+  await audio.play();
+  assert.equal(audio.paused, false);
+  assert.ok(playEvents > playEventsBeforeResume);
+
+  // Selecting track C while track A is still loading cancels A and lands on C cleanly
+  holdNextLoad = true;
+  const heldPromise = new Promise((resolve) => { notifyLoadHeld = resolve; });
+  audio.src = "http://127.0.0.1:9/media/a";
+  const loadA = audio.play();
+  await heldPromise;
+  audio.src = "http://127.0.0.1:9/media/c";
+  const loadC = audio.play();
+  releasePendingLoad?.();
+  await Promise.all([loadA, loadC]);
+  assert.equal(engine.getActiveSongId(), "c");
+  assert.equal(audio.paused, false);
+  engine.destroy();
+
+  // HtmlAudioEngine fallback A -> B -> C -> D switches src and plays each track cleanly
+  const htmlJs = ts.transpileModule(htmlSource, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
+  const htmlMod = { exports: {} };
+  new Function("module", "exports", "require", htmlJs)(
+    htmlMod,
+    htmlMod.exports,
+    () => ({ clampFinite: (v, min, max) => Math.max(min, Math.min(max, v)) })
+  );
+  const { HtmlAudioEngine } = htmlMod.exports;
+
+  const listeners = new Map();
+  const playedUrls = [];
+  const fakeElement = {
+    src: "",
+    paused: true,
+    ended: false,
+    currentTime: 0,
+    duration: 100,
+    volume: 1,
+    muted: false,
+    playbackRate: 1,
+    crossOrigin: "",
+    preload: "",
+    error: null,
+    addEventListener: (ev, fn) => {
+      if (!listeners.has(ev)) listeners.set(ev, new Set());
+      listeners.get(ev).add(fn);
+    },
+    removeEventListener: (ev, fn) => listeners.get(ev)?.delete(fn),
+    load: () => {
+      // Simulate Chromium firing native pause when src swaps on a playing audio element
+      fakeElement.paused = true;
+      for (const fn of listeners.get("pause") || []) fn();
+    },
+    play: async () => {
+      fakeElement.paused = false;
+      playedUrls.push(fakeElement.src);
+      for (const fn of listeners.get("play") || []) fn();
+    },
+    pause: () => {
+      fakeElement.paused = true;
+      for (const fn of listeners.get("pause") || []) fn();
+    }
+  };
+
+  const htmlEngine = new HtmlAudioEngine(fakeElement);
+  for (const id of ["a", "b", "c", "d"]) {
+    const url = `http://127.0.0.1:9/media/${id}`;
+    htmlEngine.load({ songId: id, url, duration: 100 });
+    await htmlEngine.play();
+    assert.equal(fakeElement.paused, false);
+  }
+  assert.deepEqual(playedUrls, [
+    "http://127.0.0.1:9/media/a",
+    "http://127.0.0.1:9/media/b",
+    "http://127.0.0.1:9/media/c",
+    "http://127.0.0.1:9/media/d"
+  ]);
+  htmlEngine.destroy();
+});

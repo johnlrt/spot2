@@ -122,3 +122,15 @@ test("crossfade target selection preserves queue and repeat priority", () => {
   assert.equal(resolveAutoTransitionTarget({ ...defaults, currentSong: songs[2], currentId: "c", currentIndex: () => 2 }), null);
   assert.equal(resolveAutoTransitionTarget({ ...defaults, currentSong: songs[2], currentId: "c", currentIndex: () => 2, repeatMode: "all" }).song.id, "a");
 });
+
+test("switching A -> B -> C -> D while playing moves to loading so transient pause cannot skip B or D", () => {
+  const m = new PlaybackTransitionCoordinator();
+  for (const id of ["a", "b", "c", "d"]) {
+    const gen = m.requestPlay(id);
+    assert.equal(m.snapshot().sourceId, id);
+    assert.equal(m.snapshot().phase, "loading");
+    assert.equal(m.isCurrent(gen, id), true);
+    m.playing();
+    assert.equal(m.snapshot().phase, "playing");
+  }
+});
