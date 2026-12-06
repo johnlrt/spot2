@@ -1,5 +1,7 @@
 # localtify
 
+**English** | [简体中文](README.zh-CN.md) | [Русский](README.ru.md)
+
 **Your music. Your computer.**
 
 A local-first desktop music player built with Electron, React, TypeScript, SQLite, and a managed `mpv` playback engine. Organize large offline libraries with albums, artists, genres, playlists, synchronized lyrics, themes, custom artwork, listening analytics, and desktop transport controls — with no account or subscription required.
